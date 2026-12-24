@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Mon, 7 Dec 2026 20:00:00 +0100
+Subject: [PATCH] nvidia: skip device removal in nv_pci_shutdown() when already suspended
+
+On arm64 systems without ACPI S4, hibernation uses HIBERNATION_SHUTDOWN,
+which calls kernel_power_off() -> device_shutdown() -> nv_pci_shutdown()
+after the hibernation image has been written to disk. At this point the
+GPU is already suspended (NV_FLAG_SUSPENDED is set) and userspace is
+frozen.
+
+Calling nv_pci_remove_helper() -> nvidia_modeset_remove() in that state
+hangs the machine instead of powering off. When NV_FLAG_SUSPENDED is
+already set, simply mark the device shut down, clear PCI bus mastering,
+and return.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
+--- a/kernel-open/nvidia/nv-pci.c
++++ b/kernel-open/nvidia/nv-pci.c
+@@ -1969,6 +1969,23 @@
+         return;
+     }
+ 
++    if ((nvl->nv_state.flags & NV_FLAG_SUSPENDED) != 0)
++    {
++        /*
++         * During HIBERNATION_SHUTDOWN (default on arm64 without ACPI S4),
++         * kernel_power_off() invokes device_shutdown() after the GPU has
++         * already been suspended for hibernation and userspace is frozen.
++         * Calling nv_pci_remove_helper() / nvidia_modeset_remove() here
++         * deadlocks; just disable bus mastering and return.
++         */
++        nvl->nv_state.is_shutdown = NV_TRUE;
++#ifdef CONFIG_PCI
++        pci_clear_master(pci_dev);
++#endif
++        udelay(1);
++        return;
++    }
++
+ #if defined(CONFIG_PM_DEVFREQ)
+     nv_pci_tegra_unregister_devfreq(pci_dev);
+ #endif
+-- 
+2.47.2

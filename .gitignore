@@ -1,0 +1,17 @@
+# Build trees, tarballs, and generated packages
+/build/
+/out/
+/src/
+/apt-repo/
+/firmware/
+*.deb
+*.buildinfo
+*.changes
+*.tar.*
+*.run
+*.bin
+*.img
+*.ko
+*.zst
+*~
+*.swp

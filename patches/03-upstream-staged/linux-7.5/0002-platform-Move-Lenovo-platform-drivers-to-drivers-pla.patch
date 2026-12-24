@@ -1,0 +1,281 @@
+From 824d3224032ff781a02bd48a51599e181f24beb9 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Thu, 24 Dec 2026 14:48:01 +0100
+Subject: [PATCH 2/3] platform: Move Lenovo platform drivers to
+ drivers/platform/lenovo
+
+Following the same layout as drivers/platform/asus, move the Lenovo
+platform drivers out of drivers/platform/x86/ into
+drivers/platform/lenovo/ so the architecture-independent ACPI and
+ACPI-WMI drivers (ideapad-laptop and the lenovo-wmi-* drivers) can be
+built on arm64 laptops as well as x86.
+
+Keep x86-specific drivers (THINKPAD_ACPI, THINKPAD_LMI, YOGABOOK, and
+YT2_1380) gated behind X86_PLATFORM_DEVICES.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ MAINTAINERS                                          | 12 ++++++------
+ drivers/platform/Kconfig                             |  2 ++
+ drivers/platform/Makefile                            |  1 +
+ drivers/platform/{x86 => }/lenovo/Kconfig            |  6 +++++-
+ drivers/platform/{x86 => }/lenovo/Makefile           |  4 ++--
+ drivers/platform/{x86 => }/lenovo/ideapad-laptop.c   |  0
+ drivers/platform/{x86 => }/lenovo/ideapad-laptop.h   |  0
+ drivers/platform/{x86 => }/lenovo/think-lmi.c        |  0
+ drivers/platform/{x86 => }/lenovo/think-lmi.h        |  0
+ drivers/platform/{x86 => }/lenovo/thinkpad_acpi.c    |  0
+ drivers/platform/{x86 => }/lenovo/wmi-camera.c       |  0
+ drivers/platform/{x86 => }/lenovo/wmi-capdata.c      |  0
+ drivers/platform/{x86 => }/lenovo/wmi-capdata.h      |  0
+ drivers/platform/{x86 => }/lenovo/wmi-events.c       |  0
+ drivers/platform/{x86 => }/lenovo/wmi-events.h       |  0
+ drivers/platform/{x86 => }/lenovo/wmi-gamezone.c     |  0
+ drivers/platform/{x86 => }/lenovo/wmi-helpers.c      |  0
+ drivers/platform/{x86 => }/lenovo/wmi-helpers.h      |  0
+ .../platform/{x86 => }/lenovo/wmi-hotkey-utilities.c |  0
+ drivers/platform/{x86 => }/lenovo/wmi-other.c        |  0
+ drivers/platform/{x86 => }/lenovo/yb9-kbdock.c       |  0
+ drivers/platform/{x86 => }/lenovo/ymc.c              |  0
+ .../lenovo/yoga-tab2-pro-1380-fastcharger.c          |  0
+ drivers/platform/{x86 => }/lenovo/yogabook.c         |  0
+ drivers/platform/x86/Kconfig                         |  1 -
+ 25 files changed, 16 insertions(+), 10 deletions(-)
+ rename drivers/platform/{x86 => }/lenovo/Kconfig (99%)
+ rename drivers/platform/{x86 => }/lenovo/Makefile (92%)
+ rename drivers/platform/{x86 => }/lenovo/ideapad-laptop.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/ideapad-laptop.h (100%)
+ rename drivers/platform/{x86 => }/lenovo/think-lmi.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/think-lmi.h (100%)
+ rename drivers/platform/{x86 => }/lenovo/thinkpad_acpi.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-camera.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-capdata.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-capdata.h (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-events.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-events.h (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-gamezone.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-helpers.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-helpers.h (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-hotkey-utilities.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/wmi-other.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/yb9-kbdock.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/ymc.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/yoga-tab2-pro-1380-fastcharger.c (100%)
+ rename drivers/platform/{x86 => }/lenovo/yogabook.c (100%)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 13dfb6e45c..51d84c1e11 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -12944,7 +12944,7 @@ M:	Ike Panhc <ikepanhc@gmail.com>
+ L:	platform-driver-x86@vger.kernel.org
+ S:	Maintained
+ W:	http://launchpad.net/ideapad-laptop
+-F:	drivers/platform/x86/lenovo/ideapad-laptop.c
++F:	drivers/platform/lenovo/ideapad-laptop.c
+ 
+ IDEAPAD LAPTOP SLIDEBAR DRIVER
+ M:	Andrey Moiseev <o2g.org.ru@gmail.com>
+@@ -15329,13 +15329,13 @@ L:	platform-driver-x86@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/wmi/devices/lenovo-wmi-gamezone.rst
+ F:	Documentation/wmi/devices/lenovo-wmi-other.rst
+-F:	drivers/platform/x86/lenovo/*
++F:	drivers/platform/lenovo/*
+ 
+ LENOVO WMI HOTKEY UTILITIES DRIVER
+ M:	Jackie Dong <xy-jackie@139.com>
+ L:	platform-driver-x86@vger.kernel.org
+ S:	Maintained
+-F:	drivers/platform/x86/lenovo/wmi-hotkey-utilities.c
++F:	drivers/platform/lenovo/wmi-hotkey-utilities.c
+ 
+ LENOVO HID drivers
+ M:	Derek J. Clark <derekjohn.clark@gmail.com>
+@@ -15353,7 +15353,7 @@ M:	Dave Carey <carvsdriver@gmail.com>
+ L:	platform-driver-x86@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/ABI/testing/sysfs-driver-lenovo-yb9-kbdock
+-F:	drivers/platform/x86/lenovo/yb9-kbdock.c
++F:	drivers/platform/lenovo/yb9-kbdock.c
+ 
+ LENOVO YOGA SLIM 7X GEN 11 EMBEDDED CONTROLLER DRIVER
+ M:	Oleg Keri <okerixx@gmail.com>
+@@ -28281,7 +28281,7 @@ S:	Maintained
+ W:	http://ibm-acpi.sourceforge.net
+ W:	http://thinkwiki.org/wiki/Ibm-acpi
+ T:	git git://repo.or.cz/linux-2.6/linux-acpi-2.6/ibm-acpi-2.6.git
+-F:	drivers/platform/x86/lenovo/thinkpad_acpi.c
++F:	drivers/platform/lenovo/thinkpad_acpi.c
+ 
+ THINKPAD T14S EMBEDDED CONTROLLER DRIVER
+ M:	Sebastian Reichel <sre@kernel.org>
+@@ -28294,7 +28294,7 @@ M:	Mark Pearson <mpearson-lenovo@squebb.ca>
+ L:	platform-driver-x86@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/ABI/testing/sysfs-class-firmware-attributes
+-F:	drivers/platform/x86/lenovo/think-lmi.?
++F:	drivers/platform/lenovo/think-lmi.?
+ 
+ THP7312 ISP DRIVER
+ M:	Laurent Pinchart <laurent.pinchart@ideasonboard.com>
+diff --git a/drivers/platform/Kconfig b/drivers/platform/Kconfig
+index 952aaac6b9..6b544af554 100644
+--- a/drivers/platform/Kconfig
++++ b/drivers/platform/Kconfig
+@@ -59,3 +59,5 @@ source "drivers/platform/raspberrypi/Kconfig"
+ source "drivers/platform/wmi/Kconfig"
+ 
+ source "drivers/platform/asus/Kconfig"
++
++source "drivers/platform/lenovo/Kconfig"
+diff --git a/drivers/platform/Makefile b/drivers/platform/Makefile
+index 24454f0cc9..9ee4730aec 100644
+--- a/drivers/platform/Makefile
++++ b/drivers/platform/Makefile
+@@ -18,3 +18,4 @@ obj-$(CONFIG_ARM64_PLATFORM_DEVICES)	+= arm64/
+ obj-$(CONFIG_BCM2835_VCHIQ)	+= raspberrypi/
+ obj-$(CONFIG_ACPI_WMI)		+= wmi/
+ obj-y				+= asus/
++obj-y				+= lenovo/
+diff --git a/drivers/platform/x86/lenovo/Kconfig b/drivers/platform/lenovo/Kconfig
+similarity index 99%
+rename from drivers/platform/x86/lenovo/Kconfig
+rename to drivers/platform/lenovo/Kconfig
+index fd0daef830..7aa706aed7 100644
+--- a/drivers/platform/x86/lenovo/Kconfig
++++ b/drivers/platform/lenovo/Kconfig
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ #
+-# Lenovo X86 Platform Specific Drivers
++# Lenovo Platform Specific Drivers
+ #
+ 
+ config IDEAPAD_LAPTOP
+@@ -69,6 +69,8 @@ config LENOVO_YMC
+ 	  This driver maps the Tablet Mode Control switch to SW_TABLET_MODE input
+ 	  events for Lenovo Yoga notebooks.
+ 
++if X86_PLATFORM_DEVICES
++
+ config THINKPAD_ACPI
+ 	tristate "ThinkPad ACPI Laptop Extras"
+ 	depends on ACPI_EC
+@@ -253,6 +255,8 @@ config YT2_1380
+ 	  To compile this driver as a module, choose M here: the module will
+ 	  be called lenovo-yogabook.
+ 
++endif # X86_PLATFORM_DEVICES
++
+ config LENOVO_WMI_CAPDATA
+ 	tristate
+ 	depends on ACPI_WMI
+diff --git a/drivers/platform/x86/lenovo/Makefile b/drivers/platform/lenovo/Makefile
+similarity index 92%
+rename from drivers/platform/x86/lenovo/Makefile
+rename to drivers/platform/lenovo/Makefile
+index 12816d8d5e..2c22d5261f 100644
+--- a/drivers/platform/x86/lenovo/Makefile
++++ b/drivers/platform/lenovo/Makefile
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ #
+-# Makefile for linux/drivers/platform/x86/lenovo
+-# Lenovo x86 Platform Specific Drivers
++# Makefile for linux/drivers/platform/lenovo
++# Lenovo Platform Specific Drivers
+ #
+ obj-$(CONFIG_IDEAPAD_LAPTOP)	+= ideapad-laptop.o
+ obj-$(CONFIG_THINKPAD_LMI)	+= think-lmi.o
+diff --git a/drivers/platform/x86/lenovo/ideapad-laptop.c b/drivers/platform/lenovo/ideapad-laptop.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/ideapad-laptop.c
+rename to drivers/platform/lenovo/ideapad-laptop.c
+diff --git a/drivers/platform/x86/lenovo/ideapad-laptop.h b/drivers/platform/lenovo/ideapad-laptop.h
+similarity index 100%
+rename from drivers/platform/x86/lenovo/ideapad-laptop.h
+rename to drivers/platform/lenovo/ideapad-laptop.h
+diff --git a/drivers/platform/x86/lenovo/think-lmi.c b/drivers/platform/lenovo/think-lmi.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/think-lmi.c
+rename to drivers/platform/lenovo/think-lmi.c
+diff --git a/drivers/platform/x86/lenovo/think-lmi.h b/drivers/platform/lenovo/think-lmi.h
+similarity index 100%
+rename from drivers/platform/x86/lenovo/think-lmi.h
+rename to drivers/platform/lenovo/think-lmi.h
+diff --git a/drivers/platform/x86/lenovo/thinkpad_acpi.c b/drivers/platform/lenovo/thinkpad_acpi.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/thinkpad_acpi.c
+rename to drivers/platform/lenovo/thinkpad_acpi.c
+diff --git a/drivers/platform/x86/lenovo/wmi-camera.c b/drivers/platform/lenovo/wmi-camera.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-camera.c
+rename to drivers/platform/lenovo/wmi-camera.c
+diff --git a/drivers/platform/x86/lenovo/wmi-capdata.c b/drivers/platform/lenovo/wmi-capdata.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-capdata.c
+rename to drivers/platform/lenovo/wmi-capdata.c
+diff --git a/drivers/platform/x86/lenovo/wmi-capdata.h b/drivers/platform/lenovo/wmi-capdata.h
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-capdata.h
+rename to drivers/platform/lenovo/wmi-capdata.h
+diff --git a/drivers/platform/x86/lenovo/wmi-events.c b/drivers/platform/lenovo/wmi-events.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-events.c
+rename to drivers/platform/lenovo/wmi-events.c
+diff --git a/drivers/platform/x86/lenovo/wmi-events.h b/drivers/platform/lenovo/wmi-events.h
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-events.h
+rename to drivers/platform/lenovo/wmi-events.h
+diff --git a/drivers/platform/x86/lenovo/wmi-gamezone.c b/drivers/platform/lenovo/wmi-gamezone.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-gamezone.c
+rename to drivers/platform/lenovo/wmi-gamezone.c
+diff --git a/drivers/platform/x86/lenovo/wmi-helpers.c b/drivers/platform/lenovo/wmi-helpers.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-helpers.c
+rename to drivers/platform/lenovo/wmi-helpers.c
+diff --git a/drivers/platform/x86/lenovo/wmi-helpers.h b/drivers/platform/lenovo/wmi-helpers.h
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-helpers.h
+rename to drivers/platform/lenovo/wmi-helpers.h
+diff --git a/drivers/platform/x86/lenovo/wmi-hotkey-utilities.c b/drivers/platform/lenovo/wmi-hotkey-utilities.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-hotkey-utilities.c
+rename to drivers/platform/lenovo/wmi-hotkey-utilities.c
+diff --git a/drivers/platform/x86/lenovo/wmi-other.c b/drivers/platform/lenovo/wmi-other.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/wmi-other.c
+rename to drivers/platform/lenovo/wmi-other.c
+diff --git a/drivers/platform/x86/lenovo/yb9-kbdock.c b/drivers/platform/lenovo/yb9-kbdock.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/yb9-kbdock.c
+rename to drivers/platform/lenovo/yb9-kbdock.c
+diff --git a/drivers/platform/x86/lenovo/ymc.c b/drivers/platform/lenovo/ymc.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/ymc.c
+rename to drivers/platform/lenovo/ymc.c
+diff --git a/drivers/platform/x86/lenovo/yoga-tab2-pro-1380-fastcharger.c b/drivers/platform/lenovo/yoga-tab2-pro-1380-fastcharger.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/yoga-tab2-pro-1380-fastcharger.c
+rename to drivers/platform/lenovo/yoga-tab2-pro-1380-fastcharger.c
+diff --git a/drivers/platform/x86/lenovo/yogabook.c b/drivers/platform/lenovo/yogabook.c
+similarity index 100%
+rename from drivers/platform/x86/lenovo/yogabook.c
+rename to drivers/platform/lenovo/yogabook.c
+diff --git a/drivers/platform/x86/Kconfig b/drivers/platform/x86/Kconfig
+index 8097f51be1..394a6b6a37 100644
+--- a/drivers/platform/x86/Kconfig
++++ b/drivers/platform/x86/Kconfig
+@@ -375,7 +375,6 @@ config SENSORS_HDAPS
+ 	  the awesome power of hdaps.
+ 
+ source "drivers/platform/x86/intel/Kconfig"
+-source "drivers/platform/x86/lenovo/Kconfig"
+ 
+ config ACPI_QUICKSTART
+ 	tristate "ACPI Quickstart button driver"
+-- 
+2.55.0
+

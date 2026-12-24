@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply NVIDIA N1X SPBM PL1/PL2 Power Limits
+After=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/n1x-spbm-power apply --delay 2
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

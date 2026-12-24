@@ -1,0 +1,51 @@
+From 52aa9e21672ae1ec50cf93b45c3d4297c35f2ba0 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Thu, 24 Dec 2026 14:44:28 +0100
+Subject: [PATCH] nvme-pci: Use simple suspend on NVIDIA N1x laptops
+
+On NVIDIA N1x laptops, the SoC only stays in Standby-DRIPS during s2idle
+when the NVMe controller is shut down.  When the drive is left in a
+host-managed power state (as happens on firmware that sets
+StorageD3Enable = 0), the SoC wakes repeatedly and draws high power
+during sleep.
+
+TODO: Fill in firsthand BEFORE measurement on Lenovo Yoga Pro 9 15N1X11
+(83SR, BIOS TUCN28WW, Unionmemory UMIS UPJTJ2TBMNW1HDY fw 1.0L06D0)
+booted with nvme.quirks=1cc4:6d05:^simple_suspend.
+
+With this quirk enabled on the same Lenovo Yoga Pro 9 15N1X11, a 45.8 min
+s2idle sleep on battery consumed 720 mWh (0.94 W average) and the drive
+resumed cleanly.
+
+Set NVME_QUIRK_SIMPLE_SUSPEND when both the NVIDIA N1x PEP device
+(NVDA6210) and laptop I2C controller (NVDA0200) are present in ACPI.
+
+Fixes: 4785d5faa935 ("PM: suspend: Do not call suspend_ops->begin()/end() for s2idle")
+Cc: stable@vger.kernel.org
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ drivers/nvme/host/pci.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/nvme/host/pci.c b/drivers/nvme/host/pci.c
+index c763bff6ac..23cba7e0fa 100644
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -3909,6 +3909,14 @@ static unsigned long check_vendor_combination_bug(struct pci_dev *pdev)
+ 	    dmi_match(DMI_PRODUCT_NAME, "XPS 13 7390"))
+ 		return NVME_QUIRK_FORCE_NO_SIMPLE_SUSPEND;
+ 
++	/*
++	 * NVIDIA N1x laptops only stay in Standby-DRIPS during s2idle when
++	 * the NVMe controller is shut down, even when StorageD3Enable is 0.
++	 */
++	if (acpi_dev_present("NVDA6210", NULL, -1) &&
++	    acpi_dev_present("NVDA0200", NULL, -1))
++		return NVME_QUIRK_SIMPLE_SUSPEND;
++
+ 	/*
+ 	 * NVMe SSD drops off the PCIe bus after system idle
+ 	 * for 10 hours on a Lenovo N60z board.
+-- 
+2.55.0
+

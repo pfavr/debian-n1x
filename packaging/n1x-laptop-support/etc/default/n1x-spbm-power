@@ -1,0 +1,6 @@
+# NVIDIA N1X / GB10 SPBM Power Limits (Watts)
+# Applied automatically on boot, resume, and AC/battery switch by n1x-spbm-power.
+AC_PL1_W=75
+AC_PL2_W=90
+BATT_PL1_W=45
+BATT_PL2_W=55

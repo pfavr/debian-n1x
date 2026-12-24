@@ -1,0 +1,11 @@
+[Unit]
+Description=Enable Lenovo Arm64 VPC Battery Conservation Mode (~80% cap)
+ConditionPathExists=/sys/bus/platform/devices/IDEA4003:00
+After=sys-devices-platform-IDEA4003:00.device
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -w /sys/class/power_supply/BAT0/charge_types ]; then echo Long_Life > /sys/class/power_supply/BAT0/charge_types; elif [ -w /sys/bus/platform/devices/IDEA4003:00/conservation_mode ]; then echo 1 > /sys/bus/platform/devices/IDEA4003:00/conservation_mode; fi'
+
+[Install]
+WantedBy=multi-user.target

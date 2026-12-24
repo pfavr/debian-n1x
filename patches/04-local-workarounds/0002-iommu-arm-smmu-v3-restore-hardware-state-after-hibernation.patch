@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Mon, 7 Dec 2026 20:00:00 +0100
+Subject: [PATCH] iommu/arm-smmu-v3: restore hardware state on syscore resume
+
+After restoring a hibernation image on arm64, the loader kernel has
+programmed each SMMUv3 instance with its own physical STRTAB_BASE,
+CMDQ_BASE and EVTQ_BASE addresses. Because arm-smmu-v3 has no PM or
+syscore resume hook, the resumed kernel immediately hits CMDQ illegal
+command errors, EVTQ floods, and broken DMA/MMIO for PCIe devices
+(including the GPU and Wi-Fi).
+
+Register a syscore_ops resume callback per SMMUv3 instance that resets
+and reprograms the SMMU registers (STRTAB, CMDQ, EVTQ, PRIQ, CR0/1/2,
+IRQ_CTRL, and CFGI_ALL/TLBI invalidations) without re-requesting IRQs.
+Use readl_relaxed_poll_timeout_atomic() in arm_smmu_update_gbpa() since
+syscore_resume() executes in atomic context with IRQs disabled.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+diff --git a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+@@ -4703,16 +4703,16 @@
+ 	int ret;
+ 	u32 reg, __iomem *gbpa = smmu->base + ARM_SMMU_GBPA;
+ 
+-	ret = readl_relaxed_poll_timeout(gbpa, reg, !(reg & GBPA_UPDATE),
+-					 1, ARM_SMMU_POLL_TIMEOUT_US);
++	ret = readl_relaxed_poll_timeout_atomic(gbpa, reg, !(reg & GBPA_UPDATE),
++						1, ARM_SMMU_POLL_TIMEOUT_US);
+ 	if (ret)
+ 		return ret;
+ 
+ 	reg &= ~clr;
+ 	reg |= set;
+ 	writel_relaxed(reg | GBPA_UPDATE, gbpa);
+-	ret = readl_relaxed_poll_timeout(gbpa, reg, !(reg & GBPA_UPDATE),
+-					 1, ARM_SMMU_POLL_TIMEOUT_US);
++	ret = readl_relaxed_poll_timeout_atomic(gbpa, reg, !(reg & GBPA_UPDATE),
++						1, ARM_SMMU_POLL_TIMEOUT_US);
+ 
+ 	if (ret)
+ 		dev_err(smmu->dev, "GBPA not responding to update\n");
+@@ -4824,7 +4824,7 @@
+ 	}
+ }
+ 
+-static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu)
++static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu, bool restore)
+ {
+ 	int ret, irq;
+ 	u32 irqen_flags = IRQ_CTRL_EVTQ_IRQEN | IRQ_CTRL_GERROR_IRQEN;
+@@ -4837,21 +4837,23 @@
+ 		return ret;
+ 	}
+ 
+-	irq = smmu->combined_irq;
+-	if (irq) {
+-		/*
+-		 * Cavium ThunderX2 implementation doesn't support unique irq
+-		 * lines. Use a single irq line for all the SMMUv3 interrupts.
+-		 */
+-		ret = devm_request_threaded_irq(smmu->dev, irq,
+-					arm_smmu_combined_irq_handler,
+-					arm_smmu_combined_irq_thread,
+-					IRQF_ONESHOT,
+-					"arm-smmu-v3-combined-irq", smmu);
+-		if (ret < 0)
+-			dev_warn(smmu->dev, "failed to enable combined irq\n");
+-	} else
+-		arm_smmu_setup_unique_irqs(smmu);
++	if (!restore) {
++		irq = smmu->combined_irq;
++		if (irq) {
++			/*
++			 * Cavium ThunderX2 implementation doesn't support unique irq
++			 * lines. Use a single irq line for all the SMMUv3 interrupts.
++			 */
++			ret = devm_request_threaded_irq(smmu->dev, irq,
++						arm_smmu_combined_irq_handler,
++						arm_smmu_combined_irq_thread,
++						IRQF_ONESHOT,
++						"arm-smmu-v3-combined-irq", smmu);
++			if (ret < 0)
++				dev_warn(smmu->dev, "failed to enable combined irq\n");
++		} else
++			arm_smmu_setup_unique_irqs(smmu);
++	}
+ 
+ 	if (smmu->features & ARM_SMMU_FEAT_PRI)
+ 		irqen_flags |= IRQ_CTRL_PRIQ_IRQEN;
+@@ -4909,7 +4911,7 @@
+ 	writel_relaxed(reg, smmu->base + ARM_SMMU_STRTAB_BASE_CFG);
+ }
+ 
+-static int arm_smmu_device_reset(struct arm_smmu_device *smmu)
++static int arm_smmu_device_reset(struct arm_smmu_device *smmu, bool restore)
+ {
+ 	int ret;
+ 	u32 reg, enables;
+@@ -5011,7 +5013,7 @@
+ 		}
+ 	}
+ 
+-	ret = arm_smmu_setup_irqs(smmu);
++	ret = arm_smmu_setup_irqs(smmu, restore);
+ 	if (ret) {
+ 		dev_err(smmu->dev, "failed to setup irqs\n");
+ 		return ret;
+@@ -5584,6 +5586,20 @@
+ 	return ERR_PTR(ret);
+ }
+ 
++static void arm_smmu_syscore_resume(void *data)
++{
++	struct arm_smmu_device *smmu = data;
++	int ret;
++
++	ret = arm_smmu_device_reset(smmu, true);
++	if (ret)
++		dev_err(smmu->dev, "failed to restore SMMU after hibernation: %d\n", ret);
++}
++
++static const struct syscore_ops arm_smmu_syscore_ops = {
++	.resume = arm_smmu_syscore_resume,
++};
++
+ static int arm_smmu_device_probe(struct platform_device *pdev)
+ {
+ 	int irq, ret;
+@@ -5671,7 +5687,7 @@
+ 	arm_smmu_rmr_install_bypass_ste(smmu);
+ 
+ 	/* Reset the device */
+-	ret = arm_smmu_device_reset(smmu);
++	ret = arm_smmu_device_reset(smmu, false);
+ 	if (ret) {
+ 		arm_smmu_device_disable(smmu);
+ 		return ret;
+@@ -5695,6 +5711,10 @@
+ 		return ret;
+ 	}
+ 
++	smmu->syscore.ops = &arm_smmu_syscore_ops;
++	smmu->syscore.data = smmu;
++	register_syscore(&smmu->syscore);
++
+ 	return 0;
+ }
+ 
+@@ -5702,6 +5722,7 @@
+ {
+ 	struct arm_smmu_device *smmu = platform_get_drvdata(pdev);
+ 
++	unregister_syscore(&smmu->syscore);
+ 	iommu_device_unregister(&smmu->iommu);
+ 	iommu_device_sysfs_remove(&smmu->iommu);
+ }
+diff --git a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.h b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.h
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.h
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.h
+@@ -14,6 +14,7 @@
+ #include <linux/kernel.h>
+ #include <linux/mmzone.h>
+ #include <linux/sizes.h>
++#include <linux/syscore_ops.h>
+ 
+ struct arm_smmu_device;
+ struct arm_vsmmu;
+@@ -968,6 +969,8 @@
+ 
+ 	struct rb_root			streams;
+ 	struct mutex			streams_mutex;
++
++	struct syscore			syscore;
+ };
+ 
+ struct arm_smmu_stream {
+-- 
+2.47.2

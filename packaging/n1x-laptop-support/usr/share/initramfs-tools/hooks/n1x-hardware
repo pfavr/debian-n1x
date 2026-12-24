@@ -1,0 +1,25 @@
+#!/bin/sh
+# Include essential NVIDIA N1X early-boot modules in initramfs:
+# - i2c_mt65xx + i2c_hid_acpi: internal keyboard for LUKS / emergency shell
+# - nvidia* : early KMS framebuffer console on the OLED panel
+set -e
+
+PREREQ=""
+
+prereqs()
+{
+	echo "$PREREQ"
+}
+
+case "${1:-}" in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+for mod in i2c_mt65xx i2c_hid_acpi nvidia nvidia_modeset nvidia_uvm nvidia_drm; do
+	manual_add_modules "$mod"
+done

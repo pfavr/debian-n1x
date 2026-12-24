@@ -1,0 +1,78 @@
+From 511693b01fe7ccd09acd031fdb64244464fba86c Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Wed, 23 Dec 2026 19:52:44 +0100
+Subject: [PATCH 1/2] HID: recognize Win8 PTPHQA certification blob on
+ Digitizers usage page
+
+Some Windows Precision Touchpads, such as the Elan/Wacom WACF2205
+(04F3:3355) ForcePad used in Lenovo Yoga Pro Gen 11 laptops (both
+Yoga Pro 9 15N1X11 and Yoga Pro 7a 15ASH11), declare their 256-byte
+PTPHQA certification blob feature report (Report ID 0x06, usage 0xc5,
+8-bit x 256) without switching back from Usage Page 0x000d (Digitizers)
+to vendor page 0xff00:
+
+  FEATURE(6)[FEATURE]
+    Field(0)
+      Application(Digitizers.TouchPad)
+      Usage(256)
+        Digitizers.00c5
+
+Because hid_scan_feature_usage() only checks for 0xff0000c5, these
+devices are classified as HID_GROUP_MULTITOUCH instead of
+HID_GROUP_MULTITOUCH_WIN_8 and fall back to MT_CLS_DEFAULT in
+hid-multitouch. That breaks hardware palm rejection (MT_QUIRK_CONFIDENCE /
+ABS_MT_TOOL_TYPE is omitted), disables Win8 PTP quirks, forces
+HID_QUIRK_MULTI_INPUT, and drops integrated stylus collections
+(such as the Yoga Pen Gen 2 on Report ID 0x12, Application
+HID_DG_DIGITIZER / Physical HID_DG_STYLUS) because export_all_inputs
+remains false.
+
+Usage 0x00c5 on the Digitizers page (0x000d) is reserved in the USB HID
+Usage Tables, and a 256-byte 8-bit Feature report on a multitouch device
+unambiguously identifies the Windows 8+ certification blob. Recognize
+0x000d00c5 alongside 0xff0000c5 in hid_scan_feature_usage() and fetch it
+once in mt_feature_mapping().
+
+Link: https://github.com/linuxwacom/input-wacom/issues/519
+Link: https://lore.kernel.org/r/20261224-hid-win8-ptphqa-digitizer-page-v1-0-7b188e5f0fb5@how.dk
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ drivers/hid/hid-core.c       | 9 ++++++++-
+ drivers/hid/hid-multitouch.c | 1 +
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/hid/hid-core.c b/drivers/hid/hid-core.c
+index 32b3c11a7c..5dfcf77d50 100644
+--- a/drivers/hid/hid-core.c
++++ b/drivers/hid/hid-core.c
+@@ -851,7 +851,14 @@ static void hid_scan_input_usage(struct hid_parser *parser, u32 usage)
+ 
+ static void hid_scan_feature_usage(struct hid_parser *parser, u32 usage)
+ {
+-	if (usage == 0xff0000c5 && parser->global.report_count == 256 &&
++	/*
++	 * Windows 8+ Precision Touchpads declare a 256-byte THQA/PTPHQA
++	 * certification blob using usage 0xc5 on vendor page 0xff00, though
++	 * some devices (such as the Elan/Wacom WACF2205 04F3:3355 ForcePad)
++	 * leave usage page 0x000d (Digitizers) active for that same blob.
++	 */
++	if ((usage == 0xff0000c5 || usage == 0x000d00c5) &&
++	    parser->global.report_count == 256 &&
+ 	    parser->global.report_size == 8)
+ 		parser->scan_flags |= HID_SCAN_FLAG_MT_WIN_8;
+ 
+diff --git a/drivers/hid/hid-multitouch.c b/drivers/hid/hid-multitouch.c
+index 9587465c1d..3dc0d393ef 100644
+--- a/drivers/hid/hid-multitouch.c
++++ b/drivers/hid/hid-multitouch.c
+@@ -611,6 +611,7 @@ static void mt_feature_mapping(struct hid_device *hdev,
+ 
+ 		break;
+ 	case 0xff0000c5:
++	case 0x000d00c5:
+ 		/* Retrieve the Win8 blob once to enable some devices */
+ 		if (usage->usage_index == 0)
+ 			mt_get_feature(hdev, field->report);
+-- 
+2.55.0
+

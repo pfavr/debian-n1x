@@ -1,0 +1,60 @@
+# Upstreaming Status & Patch Lifecycle (`debian-n1x`)
+
+Every kernel patch in this repository is organized into four lifecycle directories
+under `patches/` so that upstream progress is self-documenting and zero maintainer
+time is wasted on premature or out-of-tree-dependent submissions.
+
+---
+
+## Tier `02-upstream-submitted/` — Submitted to Mainline Linux (`lore.kernel.org`)
+
+These patches apply cleanly to mainline `-next` trees without any out-of-tree N1X
+dependencies, have been hardware-verified on the Lenovo Yoga Pro 9 15N1X11 (`83SR`),
+and are live on `lore.kernel.org`:
+
+| Patch | Subsystem | Lore Link |
+|---|---|---|
+| `0001-HID-recognize-Win8-PTPHQA-certification-blob-on-Digitizers-page.patch`<br>`0002-selftests-hid-add-test-for-Win8-PTP-with-0x000d00c5-PTPHQA.patch` | `hid/for-next` (`linux-input`) | <https://lore.kernel.org/r/20261224-hid-win8-ptphqa-digitizer-page-v1-0-7b188e5f0fb5@how.dk> |
+| `0003-ACPI-thermal-Skip-NVIDIA-N1x-power-telemetry-zones.patch` | `linux-pm` (`linux-acpi`) | <https://lore.kernel.org/r/20261224-acpi-thermal-skip-n1x-power-zones-v1-1-429fdfd2159b@how.dk> |
+
+Once merged into a mainline release we rebase onto, these files are deleted directly.
+
+---
+
+## Tier `03-upstream-staged/` — Ready for Mainline Once N1X Base Lands
+
+These patches are written in canonical mainline style (`checkpatch.pl --strict`
+clean, `W=1` verified), but are intentionally held back until NVIDIA's base N1X
+ACPI platform/power drivers (`NVDA0200`, `NVDA6210`, `ARM FFH 0x4` EC region)
+reach mainline Linux:
+
+1. **`0001-nvme-pci-Use-simple-suspend-on-NVIDIA-N1x-laptops.patch`** (and `linux-7.5/` rebase)
+   * **Target:** `linux-nvme@lists.infradead.org` (`drivers/nvme/host/pci.c`)
+   * **Why staged:** Selects `NVME_QUIRK_SIMPLE_SUSPEND` via ACPI (`NVDA6210` + `NVDA0200`) across all NVIDIA N1X laptops (measured `0.94 W` average system drain over 45.8 min `s2idle` on `83SR`). Held until N1X `Standby-DRIPS` (`NVDA6210`) lands in mainline so the patch solves a reproducible bug on a vanilla mainline kernel.
+2. **`linux-7.5/0001..0003` — `platform/lenovo` ARM64 & `IDEA4003` enablement series**
+   * **Target:** `platform-driver-x86@vger.kernel.org` (`pdx86/for-next`, Linux `7.5+`)
+   * **Commits:**
+     1. `platform/x86: ideapad-laptop: Drop unused i8042 dependency`
+     2. `platform/x86: Move Lenovo drivers to drivers/platform/lenovo` (mirroring `drivers/platform/asus`, enabling `lenovo-wmi-gamezone`, `lenovo-wmi-other`, `ideapad-laptop`, etc. on `ARM64` now that `ACPI_WMI` is arch-independent in `7.5`)
+     3. `platform/lenovo: ideapad-laptop: Add IDEA4003 support` (`GBMD`/`SBMC` 80% battery conservation mode + `SW_CAMERA_LENS_COVER` privacy switch)
+   * **Why staged:** `IDEA4003.GBMD()` and `WMIU` notifications depend on the N1X `ARM FFH offset 0x4` EC OpRegion handler (`1010-n1x-ffa-ec.patch`). Ready to send as soon as N1X FFA EC support is posted upstream.
+
+---
+
+## Tier `04-local-workarounds/` — Temporary Local Glue (Do Not Send As-Is)
+
+| Patch | Upstream Replacement Path |
+|---|---|
+| `0001-ACPI-OSI-add-Lenovo-Yoga-Pro-9-83SR.patch` | Builds on `01-n1x-soc-base/1106-ACPI-OSI-hide-Windows-2022-...`; fold with N1X `_OSI` submission if still needed upstream. |
+| `0002-iommu-arm-smmu-v3-restore-hardware-state-after-hibernation.patch` | Superseded upstream by Pranjal Shrivastava's active `iommu/arm-smmu-v3: Implement Runtime/System Sleep ops` series (`CMDQ_PROD_STOP_FLAG` + MSI restore). |
+| `0003-usb-xhci-mtk-v2-ensure-dev-ip-pdn-before-ip-sleep.patch` | Fix on top of out-of-tree `1092-usb-xhci-mtk-v2-add-ACPI-power-management-support.patch`. |
+| `0004-hwmon-spbm-NVIDIA-GB10-N1x-power-and-thermal-driver.patch` | Tracks community `spark_hwmon` (`NVDA8800`/`NVDA8810`) + `PL1`/`PL2` sysfs cap support until an official NVIDIA N1X power/hwmon driver lands. |
+| `0005-platform-arm64-add-lenovo-arm64-vpc-driver.patch` | Used on Linux `7.3.x` (where `CONFIG_ACPI_WMI` still depends on `X86`); replaced on `7.5+` by `03-upstream-staged/linux-7.5/` + mainline `lenovo-wmi-*`. |
+
+---
+
+## Tier `01-n1x-soc-base/` & `nvidia-620.85.02/`
+
+* **`01-n1x-soc-base/`:** Core NVIDIA/MediaTek N1X SoC enablement patches curated from the DGX Spark / Ubuntu / Omarchy N1X kernel stack (with all non-N1X Qualcomm/CachyOS patches and superseded `1012`/`1119` DMI quirks removed).
+* **`nvidia-620.85.02/`:** Patches against `NVIDIA/open-gpu-kernel-modules` `620.85.02` enabling OLED eDP AUX brightness, USB4 DisplayPort link retraining, and `GB20B` `s2idle` / hibernation stability.
+* **Camera (`n1x_cam`):** Maintained separately in **[`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera)** (includes modular `upstream/` `linux-media` RFC layout).

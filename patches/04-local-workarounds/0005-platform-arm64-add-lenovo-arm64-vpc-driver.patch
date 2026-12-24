@@ -1,0 +1,989 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Thu, 24 Dec 2026 10:58:30 +0100
+Subject: [PATCH] platform/arm64: add Lenovo Arm64 VPC (IDEA4003) platform
+ driver
+
+Arm64 Lenovo laptops such as the Lenovo Yoga Pro 9 15N1X11 (NVIDIA N1x)
+expose Lenovo's ACPI Virtual Power Controller (\_SB.VPC0, _HID IDEA4003)
+with the standard GBMD, SBMC and BNMC methods over ARM FF-A, keyboard
+backlight OSD and camera privacy shutter switch events via \_SB.WMIU, and
+Lenovo's GameZone thermal/fan interface via \_SB.GZFD (WMAA thermal modes
+and WMAE fan RPM). Because x86's ideapad-laptop and lenovo-wmi drivers
+are not built on arm64 in 7.3, these features were unavailable.
+
+Add a dedicated platform driver in drivers/platform/arm64/ that binds to
+ACPI IDEA4003 and exposes:
+  - Standard power_supply extensions on BAT0 (charge_types and
+    charge_control_end_threshold) for UPower/desktop integration
+  - Platform sysfs attributes (conservation_mode, rapid_charge)
+  - Thermal/fan platform_profile (low-power, balanced, performance) via
+    \_SB.GZFD.WMAA with ACPI Notify 0xEA profile-change listener
+  - Live dual-fan RPM telemetry (fan1_input, fan2_input) via hwmon using
+    \_SB.GZFD.WMAE
+  - platform::kbd_backlight LED hardware-change notifications and
+    SW_CAMERA_LENS_COVER input events via \_SB.WMIU
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ drivers/platform/arm64/Kconfig            |  23 +
+ drivers/platform/arm64/Makefile           |   1 +
+ drivers/platform/arm64/lenovo-arm64-vpc.c | 917 ++++++++++++++++++++++
+ 3 files changed, 941 insertions(+)
+ create mode 100644 drivers/platform/arm64/lenovo-arm64-vpc.c
+
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -133,4 +133,19 @@
+ 
+ 	 Say Y here to include this support.
+ 
++config LENOVO_ARM64_VPC
++	tristate "Lenovo Yoga Arm64 Virtual Power Controller and WMI driver"
++	depends on ACPI
++	depends on HWMON
++	depends on INPUT
++	depends on LEDS_CLASS
++	depends on POWER_SUPPLY
++	select ACPI_PLATFORM_PROFILE
++	help
++	  Platform driver for Lenovo Arm64 laptops (such as the Lenovo Yoga
++	  Pro 9 15N1X11 / 83SR on NVIDIA N1X) providing battery conservation
++	  mode (IDEA4003), dual-fan RPM hwmon and platform_profile (GZFD),
++	  and camera privacy switch SW_CAMERA_LENS_COVER + keyboard backlight
++	  events (WMIU).
++
+ endif # ARM64_PLATFORM_DEVICES
+
+diff --git a/drivers/platform/arm64/Makefile b/drivers/platform/arm64/Makefile
+--- a/drivers/platform/arm64/Makefile
++++ b/drivers/platform/arm64/Makefile
+@@ -12,3 +12,4 @@
+ obj-$(CONFIG_EC_LENOVO_THINKPAD_T14S) += lenovo-thinkpad-t14s.o
+ obj-$(CONFIG_EC_QCOM_HAMOA) += qcom-hamoa-ec.o
+ obj-$(CONFIG_NVIDIA_FFA_EC) += nvidia-ffa-ec.o
++obj-$(CONFIG_LENOVO_ARM64_VPC)	+= lenovo-arm64-vpc.o
+
+diff --git a/drivers/platform/arm64/lenovo-arm64-vpc.c b/drivers/platform/arm64/lenovo-arm64-vpc.c
+new file mode 100644
+--- a/drivers/platform/arm64/lenovo-arm64-vpc.c
++++ b/drivers/platform/arm64/lenovo-arm64-vpc.c
+@@ -0,0 +1,917 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Lenovo Arm64 Virtual Power Controller (VPC0 / IDEA4003) platform driver
++ *
++ * Exposes Lenovo's ACPI Virtual Power Controller battery care features
++ * (Conservation Mode and Rapid Charge), thermal/fan platform profiles and
++ * dual-fan RPM telemetry (\_SB.GZFD), keyboard backlight OSD events, and
++ * camera privacy switch events
++ * (\_SB.WMIU) on Arm64 laptops such as the Lenovo Yoga Pro 9 15N1X11
++ * (NVIDIA N1x), where x86's ideapad-laptop and lenovo-wmi drivers are not
++ * built.
++ *
++ * ACPI interfaces:
++ *   1. \_SB.VPC0 (_HID "IDEA4003"):
++ *      - GBMD(): returns battery mode bitmask; bit 5 (0x20) = Conservation Mode
++ *      - SBMC(0x03): enable Conservation Mode (caps charge around ~80%)
++ *      - SBMC(0x05): disable Conservation Mode (charge to 100%)
++ *      - BNMC(arg): query/set Rapid Charge (bits [3:0] = cmd 1/2/3, bit 31 = val)
++ *   2. \_SB.WMIU (optional):
++ *      - Notify 0xD0 / _WED(0xD0): keyboard backlight OSD (0x40..0x43) and
++ *        camera privacy shutter switch (0x0C = open, 0x0D = closed)
++ *   3. \_SB.GZFD (optional, Lenovo GameZone / Other-Method WMI over ARM FF-A):
++ *      - WMAA(0, 0x2C, le32(mode)): set smart-fan thermal profile (1/2/3)
++ *      - WMAA(0, 0x2D, le32(0)):    get smart-fan thermal profile
++ *      - Notify 0xEA:               firmware thermal profile change event
++ *      - WMAE(0, 0x11, le32(0x04030001 / 0x04030002)): read Fan 1 / Fan 2 RPM
++ *
++ * Interfaces exposed:
++ *   - /sys/class/power_supply/BAT0/{charge_types,charge_control_end_threshold}
++ *   - /sys/bus/platform/devices/IDEA4003:00/{conservation_mode,rapid_charge}
++ *   - /sys/firmware/acpi/platform_profile (low-power / balanced / performance)
++ *   - /sys/class/hwmon/hwmonX/fan{1,2}_input (live RPM)
++ *   - /sys/class/leds/platform::kbd_backlight (hw-changed OSD)
++ *   - EV_SW / SW_CAMERA_LENS_COVER input device
++ */
++
++#include <acpi/battery.h>
++#include <linux/acpi.h>
++#include <linux/bits.h>
++#include <linux/byteorder/generic.h>
++#include <linux/device.h>
++#include <linux/hwmon.h>
++#include <linux/input.h>
++#include <linux/kstrtox.h>
++#include <linux/leds.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/platform_profile.h>
++#include <linux/power_supply.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++
++#define DRIVER_NAME		"lenovo-arm64-vpc"
++#define HWMON_NAME		"lenovo_arm64_vpc"
++
++#define VPC_WMIU_NOTIFY_EVENT	0xD0
++#define VPC_CAM_SHUTTER_OPEN	0x0C
++#define VPC_CAM_SHUTTER_CLOSED	0x0D
++#define VPC_KBD_BL_OFF		0x40
++#define VPC_KBD_BL_AUTO		0x43
++
++#define VPC_GBMD_CONSERVATION	BIT(5)
++#define VPC_SBMC_CONSERV_ON	0x03
++#define VPC_SBMC_CONSERV_OFF	0x05
++
++#define VPC_BNMC_CMD_GET	0x01
++#define VPC_BNMC_CMD_SET	0x02
++#define VPC_BNMC_CMD_SUPPORT	0x03
++#define VPC_BNMC_SET_ENABLE	BIT(31)
++#define VPC_BNMC_OUT_VALID	BIT(0)
++#define VPC_BNMC_OUT_STATE	BIT(4)
++
++#define VPC_GZFD_NOTIFY_EVENT	0xEA
++#define VPC_GZFD_WMAA_SET_MODE	0x2C
++#define VPC_GZFD_WMAA_GET_MODE	0x2D
++#define VPC_GZFD_MODE_QUIET	0x01
++#define VPC_GZFD_MODE_BALANCED	0x02
++#define VPC_GZFD_MODE_PERF	0x03
++#define VPC_GZFD_MODE_CUSTOM	0xFF
++
++#define VPC_GZFD_WMAE_GET_VAL	0x11
++#define VPC_GZFD_FAN1_RPM_ID	0x04030001
++#define VPC_GZFD_FAN2_RPM_ID	0x04030002
++#define VPC_GZFD_NUM_FANS	2
++
++struct lenovo_vpc_priv {
++	struct device *dev;
++	acpi_handle handle;
++	acpi_handle wmiu_handle;
++	acpi_handle gzfd_handle;
++	struct mutex lock; /* Serializes ACPI VPC and GZFD evaluations */
++	bool has_rapid_charge;
++	bool has_kbd_bl;
++	struct acpi_battery_hook bat_hook;
++	struct led_classdev kbd_bl;
++	unsigned int kbd_bl_level;
++	struct input_dev *idev;
++	struct device *ppdev;
++};
++
++static int vpc_get_conservation(struct lenovo_vpc_priv *priv, bool *enabled)
++{
++	unsigned long long val;
++	acpi_status status;
++
++	guard(mutex)(&priv->lock);
++	status = acpi_evaluate_integer(priv->handle, "GBMD", NULL, &val);
++	if (ACPI_FAILURE(status))
++		return -EIO;
++
++	*enabled = !!(val & VPC_GBMD_CONSERVATION);
++	return 0;
++}
++
++static int vpc_set_conservation(struct lenovo_vpc_priv *priv, bool enable)
++{
++	acpi_status status;
++
++	guard(mutex)(&priv->lock);
++	status = acpi_execute_simple_method(priv->handle, "SBMC",
++					    enable ? VPC_SBMC_CONSERV_ON :
++						     VPC_SBMC_CONSERV_OFF);
++	if (ACPI_FAILURE(status))
++		return -EIO;
++
++	return 0;
++}
++
++static int vpc_eval_bnmc(struct lenovo_vpc_priv *priv, u32 arg, u64 *out)
++{
++	union acpi_object param = {
++		.integer = {
++			.type = ACPI_TYPE_INTEGER,
++			.value = arg,
++		},
++	};
++	struct acpi_object_list args = {
++		.count = 1,
++		.pointer = &param,
++	};
++	unsigned long long val;
++	acpi_status status;
++
++	status = acpi_evaluate_integer(priv->handle, "BNMC", &args, &val);
++	if (ACPI_FAILURE(status))
++		return -EIO;
++
++	*out = val;
++	return 0;
++}
++
++static int vpc_get_rapid_charge(struct lenovo_vpc_priv *priv, bool *enabled)
++{
++	u64 out;
++	int ret;
++
++	guard(mutex)(&priv->lock);
++	ret = vpc_eval_bnmc(priv, VPC_BNMC_CMD_GET, &out);
++	if (ret)
++		return ret;
++	if (!(out & VPC_BNMC_OUT_VALID))
++		return -ENODEV;
++
++	*enabled = !!(out & VPC_BNMC_OUT_STATE);
++	return 0;
++}
++
++static int vpc_set_rapid_charge(struct lenovo_vpc_priv *priv, bool enable)
++{
++	u32 arg = VPC_BNMC_CMD_SET | (enable ? VPC_BNMC_SET_ENABLE : 0);
++	u64 out;
++	int ret;
++
++	guard(mutex)(&priv->lock);
++	ret = vpc_eval_bnmc(priv, arg, &out);
++	if (ret)
++		return ret;
++	if (!(out & VPC_BNMC_OUT_VALID))
++		return -EIO;
++
++	return 0;
++}
++
++/* Platform sysfs attributes */
++
++static ssize_t conservation_mode_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct lenovo_vpc_priv *priv = dev_get_drvdata(dev);
++	bool enabled;
++	int ret;
++
++	ret = vpc_get_conservation(priv, &enabled);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", enabled ? 1 : 0);
++}
++
++static ssize_t conservation_mode_store(struct device *dev,
++				       struct device_attribute *attr,
++				       const char *buf, size_t count)
++{
++	struct lenovo_vpc_priv *priv = dev_get_drvdata(dev);
++	bool enable;
++	int ret;
++
++	ret = kstrtobool(buf, &enable);
++	if (ret)
++		return ret;
++
++	ret = vpc_set_conservation(priv, enable);
++	if (ret)
++		return ret;
++
++	return count;
++}
++static DEVICE_ATTR_RW(conservation_mode);
++
++static ssize_t rapid_charge_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct lenovo_vpc_priv *priv = dev_get_drvdata(dev);
++	bool enabled;
++	int ret;
++
++	ret = vpc_get_rapid_charge(priv, &enabled);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", enabled ? 1 : 0);
++}
++
++static ssize_t rapid_charge_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct lenovo_vpc_priv *priv = dev_get_drvdata(dev);
++	bool enable;
++	int ret;
++
++	ret = kstrtobool(buf, &enable);
++	if (ret)
++		return ret;
++
++	ret = vpc_set_rapid_charge(priv, enable);
++	if (ret)
++		return ret;
++
++	return count;
++}
++static DEVICE_ATTR_RW(rapid_charge);
++
++static umode_t vpc_attr_is_visible(struct kobject *kobj, struct attribute *attr,
++				   int idx)
++{
++	struct device *dev = kobj_to_dev(kobj);
++	struct lenovo_vpc_priv *priv = dev_get_drvdata(dev);
++
++	if (attr == &dev_attr_rapid_charge.attr && !priv->has_rapid_charge)
++		return 0;
++
++	return attr->mode;
++}
++
++static struct attribute *vpc_attrs[] = {
++	&dev_attr_conservation_mode.attr,
++	&dev_attr_rapid_charge.attr,
++	NULL,
++};
++
++static const struct attribute_group vpc_attr_group = {
++	.attrs = vpc_attrs,
++	.is_visible = vpc_attr_is_visible,
++};
++
++static const struct attribute_group *vpc_attr_groups[] = {
++	&vpc_attr_group,
++	NULL,
++};
++
++/* ACPI battery power_supply extension (charge_types + charge_control_end_threshold) */
++
++#define VPC_CONSERVATION_THRESHOLD	80
++
++static int vpc_bat_get_property(struct power_supply *psy,
++				const struct power_supply_ext *ext,
++				void *data,
++				enum power_supply_property psp,
++				union power_supply_propval *val)
++{
++	struct lenovo_vpc_priv *priv = data;
++	bool conserv = false, rapid = false;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		ret = vpc_get_conservation(priv, &conserv);
++		if (ret)
++			return ret;
++		val->intval = conserv ? VPC_CONSERVATION_THRESHOLD : 100;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_TYPES:
++		ret = vpc_get_conservation(priv, &conserv);
++		if (ret)
++			return ret;
++
++		if (conserv) {
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_LONGLIFE;
++			return 0;
++		}
++
++		if (priv->has_rapid_charge) {
++			ret = vpc_get_rapid_charge(priv, &rapid);
++			if (!ret && rapid) {
++				val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
++				return 0;
++			}
++		}
++
++		val->intval = POWER_SUPPLY_CHARGE_TYPE_STANDARD;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int vpc_bat_set_property(struct power_supply *psy,
++				const struct power_supply_ext *ext,
++				void *data,
++				enum power_supply_property psp,
++				const union power_supply_propval *val)
++{
++	struct lenovo_vpc_priv *priv = data;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (val->intval < 1 || val->intval > 100)
++			return -EINVAL;
++		if (val->intval < 100) {
++			if (priv->has_rapid_charge)
++				vpc_set_rapid_charge(priv, false);
++			ret = vpc_set_conservation(priv, true);
++		} else {
++			ret = vpc_set_conservation(priv, false);
++		}
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TYPES:
++		switch (val->intval) {
++		case POWER_SUPPLY_CHARGE_TYPE_LONGLIFE:
++		case POWER_SUPPLY_CHARGE_TYPE_CUSTOM:
++			if (priv->has_rapid_charge)
++				vpc_set_rapid_charge(priv, false);
++			ret = vpc_set_conservation(priv, true);
++			break;
++		case POWER_SUPPLY_CHARGE_TYPE_STANDARD:
++			ret = vpc_set_conservation(priv, false);
++			if (!ret && priv->has_rapid_charge)
++				ret = vpc_set_rapid_charge(priv, false);
++			break;
++		case POWER_SUPPLY_CHARGE_TYPE_FAST:
++			if (!priv->has_rapid_charge)
++				return -EINVAL;
++			ret = vpc_set_conservation(priv, false);
++			if (!ret)
++				ret = vpc_set_rapid_charge(priv, true);
++			break;
++		default:
++			return -EINVAL;
++		}
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (!ret)
++		power_supply_changed(psy);
++	return ret;
++}
++
++static int vpc_bat_property_is_writeable(struct power_supply *psy,
++					 const struct power_supply_ext *ext,
++					 void *data,
++					 enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CHARGE_TYPES ||
++	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
++}
++
++static const enum power_supply_property vpc_bat_props[] = {
++	POWER_SUPPLY_PROP_CHARGE_TYPES,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static const struct power_supply_ext vpc_bat_ext_full = {
++	.name			= DRIVER_NAME,
++	.properties		= vpc_bat_props,
++	.num_properties		= ARRAY_SIZE(vpc_bat_props),
++	.charge_types		= BIT(POWER_SUPPLY_CHARGE_TYPE_STANDARD) |
++				  BIT(POWER_SUPPLY_CHARGE_TYPE_LONGLIFE) |
++				  BIT(POWER_SUPPLY_CHARGE_TYPE_CUSTOM) |
++				  BIT(POWER_SUPPLY_CHARGE_TYPE_FAST),
++	.get_property		= vpc_bat_get_property,
++	.set_property		= vpc_bat_set_property,
++	.property_is_writeable	= vpc_bat_property_is_writeable,
++};
++
++static const struct power_supply_ext vpc_bat_ext_basic = {
++	.name			= DRIVER_NAME,
++	.properties		= vpc_bat_props,
++	.num_properties		= ARRAY_SIZE(vpc_bat_props),
++	.charge_types		= BIT(POWER_SUPPLY_CHARGE_TYPE_STANDARD) |
++				  BIT(POWER_SUPPLY_CHARGE_TYPE_LONGLIFE) |
++				  BIT(POWER_SUPPLY_CHARGE_TYPE_CUSTOM),
++	.get_property		= vpc_bat_get_property,
++	.set_property		= vpc_bat_set_property,
++	.property_is_writeable	= vpc_bat_property_is_writeable,
++};
++
++static int vpc_bat_add(struct power_supply *battery,
++		       struct acpi_battery_hook *hook)
++{
++	struct lenovo_vpc_priv *priv = container_of(hook, struct lenovo_vpc_priv,
++						    bat_hook);
++	const struct power_supply_ext *ext = priv->has_rapid_charge ?
++					     &vpc_bat_ext_full :
++					     &vpc_bat_ext_basic;
++
++	return power_supply_register_extension(battery, ext, priv->dev, priv);
++}
++
++static int vpc_bat_remove(struct power_supply *battery,
++			  struct acpi_battery_hook *hook)
++{
++	struct lenovo_vpc_priv *priv = container_of(hook, struct lenovo_vpc_priv,
++						    bat_hook);
++	const struct power_supply_ext *ext = priv->has_rapid_charge ?
++					     &vpc_bat_ext_full :
++					     &vpc_bat_ext_basic;
++
++	power_supply_unregister_extension(battery, ext);
++	return 0;
++}
++
++/* Keyboard backlight OSD and camera privacy switch via \_SB.WMIU */
++
++static enum led_brightness vpc_kbd_bl_get(struct led_classdev *cdev)
++{
++	struct lenovo_vpc_priv *priv = container_of(cdev, struct lenovo_vpc_priv,
++						    kbd_bl);
++
++	return priv->kbd_bl_level;
++}
++
++static int vpc_kbd_bl_set(struct led_classdev *cdev, enum led_brightness val)
++{
++	/* Controlled in hardware via Fn + Space */
++	return 0;
++}
++
++static int vpc_eval_wmiu_wed(acpi_handle handle, u32 event, u64 *out)
++{
++	union acpi_object param = {
++		.integer = {
++			.type = ACPI_TYPE_INTEGER,
++			.value = event,
++		},
++	};
++	struct acpi_object_list args = {
++		.count = 1,
++		.pointer = &param,
++	};
++	unsigned long long val = 0;
++	acpi_status status;
++
++	status = acpi_evaluate_integer(handle, "_WED", &args, &val);
++	if (ACPI_FAILURE(status))
++		return -EIO;
++
++	*out = val;
++	return 0;
++}
++
++static void vpc_wmiu_notify(acpi_handle handle, u32 event, void *data)
++{
++	struct lenovo_vpc_priv *priv = data;
++	u64 val = 0;
++
++	if (event != VPC_WMIU_NOTIFY_EVENT)
++		return;
++
++	if (vpc_eval_wmiu_wed(handle, event, &val))
++		return;
++
++	dev_dbg(priv->dev, "WMIU OSD event: 0x%llx\n", val);
++
++	if (priv->has_kbd_bl &&
++	    val >= VPC_KBD_BL_OFF && val <= VPC_KBD_BL_AUTO) {
++		priv->kbd_bl_level = val - VPC_KBD_BL_OFF;
++		led_classdev_notify_brightness_hw_changed(&priv->kbd_bl,
++							  priv->kbd_bl_level);
++	} else if (priv->idev && (val == VPC_CAM_SHUTTER_OPEN ||
++				  val == VPC_CAM_SHUTTER_CLOSED)) {
++		input_report_switch(priv->idev, SW_CAMERA_LENS_COVER,
++				    val == VPC_CAM_SHUTTER_CLOSED);
++		input_sync(priv->idev);
++	}
++}
++
++static void vpc_wmiu_remove_notify(void *data)
++{
++	struct lenovo_vpc_priv *priv = data;
++
++	acpi_remove_notify_handler(priv->wmiu_handle, ACPI_DEVICE_NOTIFY,
++				   vpc_wmiu_notify);
++}
++
++static void vpc_probe_wmiu(struct lenovo_vpc_priv *priv)
++{
++	struct device *dev = priv->dev;
++	struct input_dev *idev;
++	acpi_status st;
++	u64 init_val = 0;
++
++	if (ACPI_FAILURE(acpi_get_handle(NULL, "\\_SB.WMIU",
++					 &priv->wmiu_handle)))
++		return;
++
++	if (!vpc_eval_wmiu_wed(priv->wmiu_handle, VPC_WMIU_NOTIFY_EVENT,
++			       &init_val) &&
++	    init_val >= VPC_KBD_BL_OFF && init_val <= VPC_KBD_BL_AUTO)
++		priv->kbd_bl_level = init_val - VPC_KBD_BL_OFF;
++
++	priv->kbd_bl.name = "platform::kbd_backlight";
++	priv->kbd_bl.max_brightness = 3;
++	priv->kbd_bl.flags = LED_BRIGHT_HW_CHANGED;
++	priv->kbd_bl.brightness_get = vpc_kbd_bl_get;
++	priv->kbd_bl.brightness_set_blocking = vpc_kbd_bl_set;
++
++	if (!devm_led_classdev_register(dev, &priv->kbd_bl))
++		priv->has_kbd_bl = true;
++
++	idev = devm_input_allocate_device(dev);
++	if (idev) {
++		idev->name = "Lenovo Yoga extra switches";
++		idev->phys = DRIVER_NAME "/input0";
++		idev->id.bustype = BUS_HOST;
++		input_set_capability(idev, EV_SW, SW_CAMERA_LENS_COVER);
++		if (init_val == VPC_CAM_SHUTTER_OPEN ||
++		    init_val == VPC_CAM_SHUTTER_CLOSED)
++			input_report_switch(idev, SW_CAMERA_LENS_COVER,
++					    init_val == VPC_CAM_SHUTTER_CLOSED);
++		if (!input_register_device(idev))
++			priv->idev = idev;
++	}
++
++	if (!priv->has_kbd_bl && !priv->idev)
++		return;
++
++	st = acpi_install_notify_handler(priv->wmiu_handle, ACPI_DEVICE_NOTIFY,
++					 vpc_wmiu_notify, priv);
++	if (ACPI_SUCCESS(st)) {
++		devm_add_action_or_reset(dev, vpc_wmiu_remove_notify, priv);
++		dev_info(dev, "registered WMIU events (kbd_backlight=%u, camera_switch=%u)\n",
++			 priv->has_kbd_bl ? 1 : 0, priv->idev ? 1 : 0);
++	}
++}
++
++/* Thermal profile & fan RPM telemetry via \_SB.GZFD (Lenovo GameZone / WMAE) */
++
++static int vpc_gzfd_eval_u32(struct lenovo_vpc_priv *priv, const char *method,
++			     u32 method_id, u32 arg, u64 *out)
++{
++	__le32 arg_le = cpu_to_le32(arg);
++	union acpi_object params[3] = {
++		{
++			.integer = {
++				.type = ACPI_TYPE_INTEGER,
++				.value = 0,
++			},
++		},
++		{
++			.integer = {
++				.type = ACPI_TYPE_INTEGER,
++				.value = method_id,
++			},
++		},
++		{
++			.buffer = {
++				.type = ACPI_TYPE_BUFFER,
++				.length = sizeof(arg_le),
++				.pointer = (u8 *)&arg_le,
++			},
++		},
++	};
++	struct acpi_object_list args = {
++		.count = ARRAY_SIZE(params),
++		.pointer = params,
++	};
++	struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
++	union acpi_object *obj;
++	acpi_status status;
++	u64 val = 0;
++	u32 i, len;
++
++	guard(mutex)(&priv->lock);
++	status = acpi_evaluate_object(priv->gzfd_handle, (acpi_string)method,
++				      &args, out ? &output : NULL);
++	if (ACPI_FAILURE(status))
++		return -EIO;
++
++	if (!out)
++		return 0;
++
++	obj = output.pointer;
++	if (!obj)
++		return -EIO;
++
++	if (obj->type == ACPI_TYPE_INTEGER) {
++		val = obj->integer.value;
++	} else if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.length > 0) {
++		len = min_t(u32, obj->buffer.length, sizeof(val));
++		for (i = 0; i < len; i++)
++			val |= (u64)obj->buffer.pointer[i] << (i * 8);
++	} else {
++		kfree(output.pointer);
++		return -EIO;
++	}
++
++	kfree(output.pointer);
++	*out = val;
++	return 0;
++}
++
++static int vpc_profile_probe(void *drvdata, unsigned long *choices)
++{
++	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
++	set_bit(PLATFORM_PROFILE_BALANCED, choices);
++	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
++	return 0;
++}
++
++static int vpc_profile_get(struct device *dev,
++			   enum platform_profile_option *profile)
++{
++	struct lenovo_vpc_priv *priv = dev_get_drvdata(dev);
++	u64 mode = 0;
++	int ret;
++
++	ret = vpc_gzfd_eval_u32(priv, "WMAA", VPC_GZFD_WMAA_GET_MODE, 0, &mode);
++	if (ret)
++		return ret;
++
++	switch (mode) {
++	case VPC_GZFD_MODE_QUIET:
++		*profile = PLATFORM_PROFILE_LOW_POWER;
++		break;
++	case VPC_GZFD_MODE_BALANCED:
++	case 0:
++		*profile = PLATFORM_PROFILE_BALANCED;
++		break;
++	case VPC_GZFD_MODE_PERF:
++		*profile = PLATFORM_PROFILE_PERFORMANCE;
++		break;
++	case VPC_GZFD_MODE_CUSTOM:
++		*profile = PLATFORM_PROFILE_CUSTOM;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int vpc_profile_set(struct device *dev,
++			   enum platform_profile_option profile)
++{
++	struct lenovo_vpc_priv *priv = dev_get_drvdata(dev);
++	u32 mode;
++
++	switch (profile) {
++	case PLATFORM_PROFILE_LOW_POWER:
++		mode = VPC_GZFD_MODE_QUIET;
++		break;
++	case PLATFORM_PROFILE_BALANCED:
++		mode = VPC_GZFD_MODE_BALANCED;
++		break;
++	case PLATFORM_PROFILE_PERFORMANCE:
++		mode = VPC_GZFD_MODE_PERF;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	return vpc_gzfd_eval_u32(priv, "WMAA", VPC_GZFD_WMAA_SET_MODE, mode,
++				 NULL);
++}
++
++static const struct platform_profile_ops vpc_platform_profile_ops = {
++	.probe = vpc_profile_probe,
++	.profile_get = vpc_profile_get,
++	.profile_set = vpc_profile_set,
++};
++
++static void vpc_gzfd_notify(acpi_handle handle, u32 event, void *data)
++{
++	struct lenovo_vpc_priv *priv = data;
++
++	if (event != VPC_GZFD_NOTIFY_EVENT)
++		return;
++
++	if (priv->ppdev)
++		platform_profile_notify(priv->ppdev);
++}
++
++static void vpc_gzfd_remove_notify(void *data)
++{
++	struct lenovo_vpc_priv *priv = data;
++
++	acpi_remove_notify_handler(priv->gzfd_handle, ACPI_DEVICE_NOTIFY,
++				   vpc_gzfd_notify);
++}
++
++static const char * const vpc_fan_labels[VPC_GZFD_NUM_FANS] = {
++	"fan1",
++	"fan2",
++};
++
++static umode_t vpc_hwmon_is_visible(const void *data,
++				    enum hwmon_sensor_types type,
++				    u32 attr, int channel)
++{
++	if (type == hwmon_fan && channel >= 0 && channel < VPC_GZFD_NUM_FANS &&
++	    (attr == hwmon_fan_input || attr == hwmon_fan_label))
++		return 0444;
++
++	return 0;
++}
++
++static int vpc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			  u32 attr, int channel, long *val)
++{
++	struct lenovo_vpc_priv *priv = dev_get_drvdata(dev);
++	u32 fan_id;
++	u64 rpm = 0;
++	int ret;
++
++	if (type != hwmon_fan || attr != hwmon_fan_input ||
++	    channel < 0 || channel >= VPC_GZFD_NUM_FANS)
++		return -EOPNOTSUPP;
++
++	fan_id = channel == 0 ? VPC_GZFD_FAN1_RPM_ID : VPC_GZFD_FAN2_RPM_ID;
++	ret = vpc_gzfd_eval_u32(priv, "WMAE", VPC_GZFD_WMAE_GET_VAL, fan_id,
++				&rpm);
++	if (ret)
++		return ret;
++
++	*val = rpm;
++	return 0;
++}
++
++static int vpc_hwmon_read_string(struct device *dev,
++				 enum hwmon_sensor_types type, u32 attr,
++				 int channel, const char **str)
++{
++	if (type == hwmon_fan && attr == hwmon_fan_label &&
++	    channel >= 0 && channel < VPC_GZFD_NUM_FANS) {
++		*str = vpc_fan_labels[channel];
++		return 0;
++	}
++
++	return -EOPNOTSUPP;
++}
++
++static const struct hwmon_channel_info * const vpc_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(fan,
++			   HWMON_F_INPUT | HWMON_F_LABEL,
++			   HWMON_F_INPUT | HWMON_F_LABEL),
++	NULL
++};
++
++static const struct hwmon_ops vpc_hwmon_ops = {
++	.is_visible = vpc_hwmon_is_visible,
++	.read = vpc_hwmon_read,
++	.read_string = vpc_hwmon_read_string,
++};
++
++static const struct hwmon_chip_info vpc_hwmon_chip_info = {
++	.ops = &vpc_hwmon_ops,
++	.info = vpc_hwmon_info,
++};
++
++static void vpc_probe_gzfd(struct lenovo_vpc_priv *priv)
++{
++	struct device *dev = priv->dev;
++	struct device *hwdev;
++	u64 mode = 0;
++
++	if (ACPI_FAILURE(acpi_get_handle(NULL, "\\_SB.GZFD",
++					 &priv->gzfd_handle)))
++		return;
++
++	if (acpi_has_method(priv->gzfd_handle, "WMAA") &&
++	    !vpc_gzfd_eval_u32(priv, "WMAA", VPC_GZFD_WMAA_GET_MODE, 0,
++			       &mode)) {
++		priv->ppdev = devm_platform_profile_register(dev, DRIVER_NAME,
++							     priv,
++							     &vpc_platform_profile_ops);
++		if (IS_ERR(priv->ppdev)) {
++			dev_warn(dev, "failed to register platform_profile: %ld\n",
++				 PTR_ERR(priv->ppdev));
++			priv->ppdev = NULL;
++		} else {
++			acpi_status st;
++
++			st = acpi_install_notify_handler(priv->gzfd_handle,
++							 ACPI_DEVICE_NOTIFY,
++							 vpc_gzfd_notify, priv);
++			if (ACPI_SUCCESS(st))
++				devm_add_action_or_reset(dev,
++							 vpc_gzfd_remove_notify,
++							 priv);
++			dev_info(dev, "registered platform_profile via \\_SB.GZFD (mode=%llu)\n",
++				 mode);
++		}
++	}
++
++	if (acpi_has_method(priv->gzfd_handle, "WMAE")) {
++		hwdev = devm_hwmon_device_register_with_info(dev, HWMON_NAME,
++							     priv,
++							     &vpc_hwmon_chip_info,
++							     NULL);
++		if (IS_ERR(hwdev))
++			dev_warn(dev, "failed to register fan hwmon: %ld\n",
++				 PTR_ERR(hwdev));
++		else
++			dev_info(dev, "registered dual-fan RPM hwmon via \\_SB.GZFD\n");
++	}
++}
++
++static int lenovo_vpc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++	struct lenovo_vpc_priv *priv;
++	bool conserv;
++	u64 out;
++	int ret;
++
++	if (!adev)
++		return -ENODEV;
++
++	if (!acpi_has_method(adev->handle, "GBMD") ||
++	    !acpi_has_method(adev->handle, "SBMC"))
++		return -ENODEV;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = dev;
++	priv->handle = adev->handle;
++	mutex_init(&priv->lock);
++	platform_set_drvdata(pdev, priv);
++
++	ret = vpc_get_conservation(priv, &conserv);
++	if (ret) {
++		dev_err(dev, "failed to read GBMD: %d\n", ret);
++		return ret;
++	}
++
++	if (acpi_has_method(adev->handle, "BNMC")) {
++		if (!vpc_eval_bnmc(priv, VPC_BNMC_CMD_SUPPORT, &out) &&
++		    (out & VPC_BNMC_OUT_VALID) && (out & VPC_BNMC_OUT_STATE))
++			priv->has_rapid_charge = true;
++	}
++
++	priv->bat_hook.name = "Lenovo Arm64 VPC Battery Care";
++	priv->bat_hook.add_battery = vpc_bat_add;
++	priv->bat_hook.remove_battery = vpc_bat_remove;
++
++	ret = devm_acpi_battery_hook_register(dev, &priv->bat_hook);
++	if (ret)
++		return ret;
++
++	vpc_probe_wmiu(priv);
++
++	vpc_probe_gzfd(priv);
++
++	dev_info(dev, "conservation_mode=%u rapid_charge_supported=%u\n",
++		 conserv ? 1 : 0, priv->has_rapid_charge ? 1 : 0);
++
++	return 0;
++}
++
++static const struct acpi_device_id lenovo_vpc_acpi_ids[] = {
++	{ "IDEA4003", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, lenovo_vpc_acpi_ids);
++
++static struct platform_driver lenovo_vpc_driver = {
++	.probe = lenovo_vpc_probe,
++	.driver = {
++		.name = DRIVER_NAME,
++		.acpi_match_table = lenovo_vpc_acpi_ids,
++		.dev_groups = vpc_attr_groups,
++	},
++};
++module_platform_driver(lenovo_vpc_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("Peter Favrholdt <linux@how.dk>");
++MODULE_DESCRIPTION("Lenovo Arm64 Virtual Power Controller (IDEA4003) platform driver");

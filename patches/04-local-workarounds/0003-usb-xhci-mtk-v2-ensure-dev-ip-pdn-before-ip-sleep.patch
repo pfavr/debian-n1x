@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Mon, 7 Dec 2026 20:00:00 +0100
+Subject: [PATCH] usb: xhci-mtk-v2: ensure device IP is powered down before ip-sleep
+
+After resuming from a previous sleep or hibernation cycle,
+CTRL2_IP_DEV_PDN in IPPC_IP_PW_CTRL2 may no longer be set, causing
+subsequent calls to usb3_ippc_enter_lps() to time out with
+"xHCI sleep failed" (-ETIMEDOUT) and abort suspend/hibernation.
+
+Set CTRL2_IP_DEV_PDN in usb3_ippc_enter_lps() right before powering down
+the host IP so ip-sleep succeeds reliably across repeated sleep cycles.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+diff --git a/drivers/usb/host/xhci-mtk-v2.c b/drivers/usb/host/xhci-mtk-v2.c
+--- a/drivers/usb/host/xhci-mtk-v2.c
++++ b/drivers/usb/host/xhci-mtk-v2.c
+@@ -627,6 +627,9 @@ static int usb3_ippc_enter_lps(struct xhci_plat_priv *priv)
+ 	for (i = 0; i < priv->u2port_cnt; i++)
+ 		usb_set_bits(ibase, IPPC_U2_CTRL(i), CTRL_U2_PORT_PDN);
+ 
++	/* power down device ip, otherwise ip-sleep will fail */
++	usb_set_bits(ibase, IPPC_IP_PW_CTRL2, CTRL2_IP_DEV_PDN);
++
+ 	// power down host ip
+ 	usb_set_bits(ibase, IPPC_IP_PW_CTRL1, CTRL1_IP_HOST_PDN);
+ 
+-- 
+2.47.2

@@ -1,0 +1,139 @@
+#!/usr/bin/python3
+"""Configure NVIDIA/MediaTek N1X (GB10) SPBM PL1/PL2 power limits.
+
+Uses the in-tree spbm hwmon sysfs interface (Secure Boot / lockdown compatible).
+"""
+import glob
+import os
+import sys
+import time
+
+CFG_PATH = "/etc/default/n1x-spbm-power"
+ADP_PATH = "/sys/class/power_supply/ADP0/online"
+
+
+def load_cfg():
+    cfg = {"AC_PL1_W": 75, "AC_PL2_W": 90, "BATT_PL1_W": 45, "BATT_PL2_W": 55}
+    if os.path.exists(CFG_PATH):
+        with open(CFG_PATH, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k in cfg:
+                    cfg[k] = int(v.strip())
+    return cfg
+
+
+def is_ac_online():
+    try:
+        with open(ADP_PATH, encoding="utf-8") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def find_spbm_hwmon():
+    for name_path in sorted(glob.glob("/sys/class/hwmon/hwmon*/name")):
+        try:
+            with open(name_path, encoding="utf-8") as f:
+                if f.read().strip() == "spbm":
+                    return os.path.dirname(name_path)
+        except OSError:
+            continue
+    return None
+
+
+def hwmon_cap_paths(hwmon_dir):
+    paths = {}
+    for label_path in glob.glob(os.path.join(hwmon_dir, "power*_label")):
+        try:
+            with open(label_path, encoding="utf-8") as f:
+                label = f.read().strip()
+        except OSError:
+            continue
+        cap = label_path[:-6] + "_cap"
+        if os.path.exists(cap):
+            paths[label] = cap
+    return paths
+
+
+def set_limits(pl1_w, pl2_w):
+    if not (15 <= pl1_w <= 100 and 20 <= pl2_w <= 120 and pl1_w <= pl2_w):
+        raise ValueError(f"Unsafe or invalid limits: PL1={pl1_w}W PL2={pl2_w}W")
+
+    hwmon_dir = find_spbm_hwmon()
+    if not hwmon_dir:
+        print("n1x-spbm-power: spbm hwmon device not present; skipping", file=sys.stderr)
+        return
+
+    caps = hwmon_cap_paths(hwmon_dir)
+    if "pl1" not in caps or "pl2" not in caps:
+        print(f"n1x-spbm-power: pl1/pl2 cap attributes missing in {hwmon_dir}", file=sys.stderr)
+        return
+
+    try:
+        with open(caps["pl1"], "w", encoding="utf-8") as f:
+            f.write(f"{pl1_w * 1000000}\n")
+        with open(caps["pl2"], "w", encoding="utf-8") as f:
+            f.write(f"{pl2_w * 1000000}\n")
+    except PermissionError:
+        print(
+            "n1x-spbm-power: permission denied writing power*_cap "
+            "(ensure spbm is loaded with allow_power_cap=1 and run as root)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    with open(caps["pl1"], encoding="utf-8") as f:
+        eff1 = int(f.read().strip()) / 1e6
+    with open(caps["pl2"], encoding="utf-8") as f:
+        eff2 = int(f.read().strip()) / 1e6
+    print(f"SPBM updated via hwmon ({hwmon_dir}): PL1={eff1:.1f}W PL2={eff2:.1f}W")
+
+
+def show_status():
+    ac = "AC" if is_ac_online() else "Battery"
+    hwmon_dir = find_spbm_hwmon()
+    if not hwmon_dir:
+        print(f"Power={ac} | backend=none (spbm hwmon not loaded)")
+        return
+    caps = hwmon_cap_paths(hwmon_dir)
+    pl1 = 0.0
+    pl2 = 0.0
+    if "pl1" in caps:
+        with open(caps["pl1"], encoding="utf-8") as f:
+            pl1 = int(f.read().strip()) / 1e6
+    if "pl2" in caps:
+        with open(caps["pl2"], encoding="utf-8") as f:
+            pl2 = int(f.read().strip()) / 1e6
+    print(f"Power={ac} | backend=hwmon ({hwmon_dir}) | PL1={pl1:.1f}W PL2={pl2:.1f}W")
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "apply"
+    if cmd == "status":
+        show_status()
+    elif cmd == "apply":
+        if "--delay" in args:
+            time.sleep(float(args[args.index("--delay") + 1]))
+        cfg = load_cfg()
+        if is_ac_online():
+            set_limits(cfg["AC_PL1_W"], cfg["AC_PL2_W"])
+        else:
+            set_limits(cfg["BATT_PL1_W"], cfg["BATT_PL2_W"])
+    elif cmd == "set" and len(args) == 3:
+        set_limits(int(args[1]), int(args[2]))
+    else:
+        print(
+            "Usage: n1x-spbm-power [status | apply [--delay SEC] | set <PL1_W> <PL2_W>]",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

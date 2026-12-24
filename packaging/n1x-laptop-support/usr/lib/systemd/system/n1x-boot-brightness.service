@@ -1,0 +1,12 @@
+[Unit]
+Description=Set initial NVIDIA N1X OLED panel brightness
+ConditionPathExists=/sys/class/backlight/nvidia_0/brightness
+Before=display-manager.service
+After=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '[ -w /sys/class/backlight/nvidia_0/brightness ] && echo 60 > /sys/class/backlight/nvidia_0/brightness || true'
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Light the NVIDIA N1X OLED panel early during boot (e.g. for LUKS prompt),
+# because the panel powers on at a very dim level until nvidia_0/brightness
+# is written for the first time.
+PREREQ="udev"
+
+prereqs()
+{
+	echo "$PREREQ"
+}
+
+case "${1:-}" in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+if [ -w /sys/class/backlight/nvidia_0/brightness ]; then
+	echo 60 > /sys/class/backlight/nvidia_0/brightness 2>/dev/null || true
+fi
