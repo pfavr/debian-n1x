@@ -96,12 +96,19 @@ TOKEN="$(gh auth token)"
 # Upload .deb packages FIRST, then Packages/Release/InRelease metadata LAST for atomic clients
 upload_asset() {
   local file="$1"
-  local name
+  local force="${2:-0}"
+  local name local_size existing_info existing_id existing_size
   name="$(basename "$file")"
-  local existing_id
-  existing_id="$(gh api "repos/${REPO}/releases/${REL_ID}/assets?per_page=100" \
-    --jq ".[] | select(.name == \"${name}\") | .id" | head -n 1 || true)"
-  if [[ -n "$existing_id" ]]; then
+  local_size="$(stat -c %s "$file")"
+  existing_info="$(gh api "repos/${REPO}/releases/${REL_ID}/assets?per_page=100" \
+    --jq ".[] | select(.name == \"${name}\") | \"\(.id) \(.size)\"" | head -n 1 || true)"
+  if [[ -n "$existing_info" ]]; then
+    existing_id="${existing_info%% *}"
+    existing_size="${existing_info##* }"
+    if [[ "$force" != "1" && "$existing_size" == "$local_size" ]]; then
+      echo "  -> Keeping unchanged $name ($(du -h "$file" | awk '{print $1}'))"
+      return 0
+    fi
     gh api -X DELETE "repos/${REPO}/releases/assets/${existing_id}" >/dev/null
   fi
   echo "  -> Uploading $name ($(du -h "$file" | awk '{print $1}'))..."
@@ -113,10 +120,10 @@ upload_asset() {
 }
 
 for f in "$APT_DIR"/*.deb; do
-  upload_asset "$f"
+  upload_asset "$f" 0
 done
 for meta in Packages Packages.gz Release Release.gpg InRelease; do
-  upload_asset "$APT_DIR/$meta"
+  upload_asset "$APT_DIR/$meta" 1
 done
 
 echo "==> APT Repository published: https://github.com/${REPO}/releases/download/${TAG}"

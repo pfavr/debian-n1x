@@ -23,8 +23,9 @@ hardware-verified on the **Lenovo Yoga Pro 9 15N1X11 (`83SR`)**.
 | **Suspend-to-Idle (`s2idle` / DRIPS deep sleep)** | Working (`~0.94 W` measured) | `01-n1x-soc-base` + `03-upstream-staged/0001-nvme-pci-...` |
 | **Full Hibernation (Suspend-to-Disk)** | Working | `04-local-workarounds/0002-iommu-arm-smmu-v3-...` + `nvidia-0011`/`0013` |
 | **SoC Power Limits (`PL1`/`PL2`) & Accurate Thermal Zones** | Working (**Thermal fix sent upstream**) | `02-upstream-submitted/0003-ACPI-thermal-...` + `spbm` hwmon + `n1x-spbm-power` |
-| **Dual-Fan RPM, 80% Battery Care & Keyboard Backlight OSD** | Working | `lenovo-arm64-vpc` (`IDEA4003`, `GZFD`, `WMIU`) |
+| **Dual-Fan RPM, 80% Battery Care & Keyboard Backlight OSD** | Working | `lenovo-arm64-vpc` (`7.3.6`) / mainline `ideapad-laptop` + `lenovo-wmi-*` (`7.5`) |
 | **CPU CPPC Frequency Scaling** | Working | `n1x-laptop-support` (`71-n1x-cppc.rules`) |
+| **Linux `7.5` Merge-Window Port (`7.4.0-7.5pre-n1x-debian`)** | Built & Packaged | `linux-image-7.4.0-7.5pre-n1x-debian` + `nvidia-0014-linux-7.5-compat.patch` + `n1x-camera-dkms` |
 
 ---
 
@@ -72,6 +73,11 @@ sudo apt update && sudo apt upgrade
   ```
 * **Inspect or tune SoC `PL1`/`PL2` power limits:**
   Edit `/etc/default/n1x-spbm-power` and run `sudo n1x-spbm-power apply` (check live telemetry with `n1x-spbm-power status` or `sensors`).
+* **Test the Linux `7.5` merge-window kernel side-by-side (`7.4.0-7.5pre-n1x-debian`):**
+  The default `linux-image-n1x-debian` meta-package tracks the stable `7.3.6-n1x-debian` production kernel, while our forward-ported Linux `7.5` kernel (which replaces `lenovo-arm64-vpc` with our staged mainline `drivers/platform/lenovo/` `ideapad-laptop` `IDEA4003` + `lenovo-wmi-*` series and adds Linux `7.5` compatibility for NVIDIA `620.85.02`) can be installed side-by-side from APT:
+  ```bash
+  sudo apt-get install linux-image-7.4.0-7.5pre-n1x-debian linux-headers-7.4.0-7.5pre-n1x-debian
+  ```
 * **Custom `systemd-boot` dual-boot setups:**
   If you manage `systemd-boot` manually instead of GRUB, pass these kernel parameters in your boot entry:
   ```text
@@ -105,6 +111,9 @@ Place `linux-7.3.6.tar.xz` and `NVIDIA-kernel-module-source-620.85.02.tar.xz` in
 ./scripts/build-nvidia-userspace-deb.sh --download
 ./scripts/build-support-packages.sh
 ./scripts/build-debian-kernel.sh
+
+# Optional: build the Linux 7.5 merge-window kernel + NVIDIA 620.85.02 packages:
+./scripts/build-linux-7.5.sh
 ```
 
 ## License

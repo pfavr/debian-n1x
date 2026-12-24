@@ -53,8 +53,12 @@ reach mainline Linux:
 
 ---
 
-## Tier `01-n1x-soc-base/` & `nvidia-620.85.02/`
+## Tier `01-n1x-soc-base/`, `linux-7.5/`, & `nvidia-620.85.02/`
 
 * **`01-n1x-soc-base/`:** Core NVIDIA/MediaTek N1X SoC enablement patches curated from the DGX Spark / Ubuntu / Omarchy N1X kernel stack (with all non-N1X Qualcomm/CachyOS patches and superseded `1012`/`1119` DMI quirks removed).
-* **`nvidia-620.85.02/`:** Patches against `NVIDIA/open-gpu-kernel-modules` `620.85.02` enabling OLED eDP AUX brightness, USB4 DisplayPort link retraining, and `GB20B` `s2idle` / hibernation stability.
-* **Camera (`n1x_cam`):** Maintained separately in **[`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera)** (includes modular `upstream/` `linux-media` RFC layout).
+* **`patches/linux-7.5/` & `config/config.n1x-arm64-7.5`:** Forward-port onto Linux `7.5` (`19ccdec18fd3`), verifying what has already merged in mainline `7.5`:
+  * ARM64 `FFixedHW` FF-A Direct Req2 (`drivers/acpi/arm64/ffh.c`, `offset == 2`)
+  * Architecture-independent `CONFIG_ACPI_WMI`, allowing our staged 3-patch `drivers/platform/lenovo/` (`ideapad-laptop` `IDEA4003` + `lenovo-wmi-gamezone` + `lenovo-wmi-other`) series to replace the local `lenovo-arm64-vpc` driver
+  * `sbsa_gwdt` system sleep PM ops, `cppc_cpufreq` `auto_sel` hotplug save/restore, `ucsi_init_work` `-EAGAIN` retry (`1083`), and `tb_apple_add_links` cleanup
+* **`nvidia-620.85.02/`:** Patches against `NVIDIA/open-gpu-kernel-modules` `620.85.02` enabling OLED eDP AUX brightness, USB4 DisplayPort link retraining, `GB20B` `s2idle` / hibernation stability, and Linux `7.4`/`7.5` API compatibility (`nvidia-0014-linux-7.5-compat.patch`: 6-arg `dma_fence_init`, `struct proc_ops` `.proc_show`/`.proc_write_buf`, and `dma_buf_map_sgt`/`dma_buf_unmap_sgt`).
+* **Camera (`n1x_cam`):** Maintained separately in **[`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera)** (includes modular `upstream/` `linux-media` RFC layout; verified with DKMS on both `7.3.6-n1x-debian` and `7.4.0-7.5pre-n1x-debian`).
