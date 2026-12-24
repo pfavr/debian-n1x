@@ -34,7 +34,10 @@ for deb in "${DEBS[@]}"; do
       continue
       ;;
   esac
-  cp -v "$deb" "$APT_DIR/$bn"
+  # GitHub Releases normalizes '~' and ':' in asset filenames to '.'; normalize
+  # before dpkg-scanpackages so Filename: in Packages matches GitHub's URLs 1:1.
+  safe_bn="${bn//[~:]/.}"
+  cp -v "$deb" "$APT_DIR/$safe_bn"
 done
 
 cd "$APT_DIR"
