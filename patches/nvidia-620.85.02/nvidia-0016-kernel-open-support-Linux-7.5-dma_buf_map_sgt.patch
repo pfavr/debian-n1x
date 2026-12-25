@@ -1,0 +1,87 @@
+From: Peter Favrholdt <linux@how.dk>
+Subject: [PATCH] kernel-open: support Linux 7.5 dma_buf_map_sgt() rename
+
+Linux 7.5 renamed dma_buf_map_attachment() and dma_buf_unmap_attachment()
+to dma_buf_map_sgt() and dma_buf_unmap_sgt(). Add a conftest check for
+dma_buf_map_sgt() and map the legacy names in nv-dmabuf.c and
+uvm_va_range_dmabuf.c when present.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ kernel-open/conftest.sh                       | 13 +++++++++++++
+ kernel-open/nvidia-uvm/nvidia-uvm.Kbuild      |  1 +
+ kernel-open/nvidia-uvm/uvm_va_range_dmabuf.c  |  5 +++++
+ kernel-open/nvidia/nv-dmabuf.c                |  5 +++++
+ kernel-open/nvidia/nvidia.Kbuild              |  1 +
+ 5 files changed, 25 insertions(+)
+
+--- a/kernel-open/conftest.sh
++++ b/kernel-open/conftest.sh
+@@ -2554,6 +2554,19 @@
+             fi
+         ;;
+ 
++        dma_buf_map_sgt)
++            #
++            # Determine if dma_buf_map_sgt() is present (renamed from
++            # dma_buf_map_attachment() in Linux 7.5).
++            #
++            CODE="
++            #include <linux/dma-buf.h>
++            void conftest_dma_buf_map_sgt(void) {
++                dma_buf_map_sgt();
++            }"
++            compile_check_conftest "$CODE" "NV_DMA_BUF_MAP_SGT_PRESENT" "" "functions"
++        ;;
++
+         dma_buf_supports_dynamic_importer)
+             #
+             # Determine if a move_notify() callback is present in struct
+--- a/kernel-open/nvidia/nvidia.Kbuild
++++ b/kernel-open/nvidia/nvidia.Kbuild
+@@ -172,6 +172,7 @@
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_ops_has_map
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_ops_has_map_atomic
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_attachment_has_peer2peer
++NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_map_sgt
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += devm_clk_bulk_get_all
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += thermal_zone_for_each_trip
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += thermal_bind_cdev_to_trip
+--- a/kernel-open/nvidia/nv-dmabuf.c
++++ b/kernel-open/nvidia/nv-dmabuf.c
+@@ -25,6 +25,11 @@
+ 
+ #if defined(CONFIG_DMA_SHARED_BUFFER)
+ 
++#if defined(NV_DMA_BUF_MAP_SGT_PRESENT)
++#define dma_buf_map_attachment dma_buf_map_sgt
++#define dma_buf_unmap_attachment dma_buf_unmap_sgt
++#endif
++
+ typedef struct nv_dma_buf_mem_handle
+ {
+     // Memory handle, offset and size
+--- a/kernel-open/nvidia-uvm/nvidia-uvm.Kbuild
++++ b/kernel-open/nvidia-uvm/nvidia-uvm.Kbuild
+@@ -57,6 +57,7 @@
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += page_pgmap
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += iommu_is_dma_domain
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += vma_is_hugetlb
++NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_map_sgt
+ 
+ NV_CONFTEST_TYPE_COMPILE_TESTS += mmu_notifier_ops_arch_invalidate_secondary_tlbs
+ NV_CONFTEST_TYPE_COMPILE_TESTS += migrate_vma_added_flags
+--- a/kernel-open/nvidia-uvm/uvm_va_range_dmabuf.c
++++ b/kernel-open/nvidia-uvm/uvm_va_range_dmabuf.c
+@@ -42,6 +42,11 @@
+ #include <linux/dma-buf.h>
+ #include <linux/dma-resv.h>
+ 
++#if defined(NV_DMA_BUF_MAP_SGT_PRESENT)
++#define dma_buf_map_attachment dma_buf_map_sgt
++#define dma_buf_unmap_attachment dma_buf_unmap_sgt
++#endif
++
+ // Mutable iterator data state passed to uvm_dma_buf_pte_maker()
+ typedef struct {
+     uvm_gpu_t *mapping_gpu;

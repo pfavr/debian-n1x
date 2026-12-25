@@ -8,7 +8,7 @@ KSRC="$ROOT/build/linux-${KVER}"
 NVSRC="$ROOT/build/NVIDIA-kernel-module-source-${NVVER}"
 OUT="${OUT:-$ROOT/out}"
 JOBS="${JOBS:-$(nproc)}"
-KDEB_PKGVERSION="${KDEB_PKGVERSION:-${KVER}-n1x-8}"
+KDEB_PKGVERSION="${KDEB_PKGVERSION:-${KVER}-n1x-9}"
 BUILD_DBG="${BUILD_DBG:-0}"
 MAINTAINER="${MAINTAINER:-Peter Favrholdt <linux@how.dk>}"
 

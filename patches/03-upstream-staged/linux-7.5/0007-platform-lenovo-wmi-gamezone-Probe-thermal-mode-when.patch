@@ -1,4 +1,4 @@
-From 12bab36f201eb5c28038d21e1ada163cd99546f4 Mon Sep 17 00:00:00 2001
+From a0b3beca818855e819741cc903e069a4b3db4a41 Mon Sep 17 00:00:00 2001
 From: Peter Favrholdt <linux@how.dk>
 Date: Fri, 25 Dec 2026 20:31:32 +0100
 Subject: [PATCH 7/7] platform/lenovo: wmi-gamezone: Probe thermal mode when

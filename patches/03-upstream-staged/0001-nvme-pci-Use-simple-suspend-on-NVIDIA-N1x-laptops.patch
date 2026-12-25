@@ -30,14 +30,16 @@ Signed-off-by: Peter Favrholdt <linux@how.dk>
 diff --git a/drivers/nvme/host/pci.c b/drivers/nvme/host/pci.c
 --- a/drivers/nvme/host/pci.c
 +++ b/drivers/nvme/host/pci.c
-@@ -3872,6 +3872,14 @@
+@@ -3872,6 +3872,16 @@
  	struct nvme_dev *dev = pci_get_drvdata(pdev);
  
  	/*
 +	 * NVIDIA N1x laptops only stay in Standby-DRIPS during s2idle when
-+	 * the NVMe controller is shut down, even when StorageD3Enable is 0.
++	 * the internal NVMe controller is shut down, even when StorageD3Enable
++	 * is 0.
 +	 */
-+	if (acpi_dev_present("NVDA6210", NULL, -1) &&
++	if (!pci_is_thunderbolt_attached(pdev) &&
++	    acpi_dev_present("NVDA6210", NULL, -1) &&
 +	    acpi_dev_present("NVDA0200", NULL, -1))
 +		return NVME_QUIRK_SIMPLE_SUSPEND;
 +

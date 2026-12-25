@@ -23,7 +23,7 @@ hardware-verified on the **Lenovo Yoga Pro 9 15N1X11 (`83SR`)**.
 | **Suspend-to-Idle (`s2idle` / DRIPS deep sleep)** | Working (`~0.94 W` measured) | `01-n1x-soc-base` + `03-upstream-staged/0001-nvme-pci-...` |
 | **Full Hibernation (Suspend-to-Disk)** | Working | `04-local-workarounds/0002-iommu-arm-smmu-v3-...` + `nvidia-0011`/`0013` |
 | **SoC Power Limits (`PL1`/`PL2`) & Accurate Thermal Zones** | Working (**Thermal fix sent upstream**) | `02-upstream-submitted/0003-ACPI-thermal-...` + `spbm` hwmon + `n1x-spbm-power` |
-| **Dual-Fan RPM, Thermal Profiles, 80% Battery Care & Keyboard Backlight OSD** | Working | Mainline `ideapad-laptop` + `lenovo-wmi-gamezone` + `lenovo-wmi-other` (`7.5` default) / `lenovo-arm64-vpc` (`7.3.6` fallback) |
+| **Dual-Fan RPM, Thermal Profiles, 80% Battery Care, Mic-Mute LED & Keyboard Backlight OSD** | Working | Mainline `ideapad-laptop` + `lenovo-wmi-{gamezone,other,hotkey-utilities}` (`7.5` default) / `lenovo-arm64-vpc` (`7.3.6` fallback) |
 | **CPU CPPC Frequency Scaling** | Working | `n1x-laptop-support` (`71-n1x-cppc.rules`) |
 | **Linux `7.5` Default Kernel (`7.4.0-7.5pre-n1x-debian`) + `7.3.6` Fallback** | Default & Packaged | `linux-image-n1x-debian` -> `linux-image-7.4.0-7.5pre-n1x-debian` (`linux-image-7.3.6-n1x-debian` kept in APT as fallback) |
 

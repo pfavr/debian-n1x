@@ -1,4 +1,4 @@
-From 1c252974785a2edfb653a4fefee5201ad812d011 Mon Sep 17 00:00:00 2001
+From b967921328c23acc1949dc6a9b12cad2688904c2 Mon Sep 17 00:00:00 2001
 From: Peter Favrholdt <linux@how.dk>
 Date: Thu, 24 Dec 2026 14:48:01 +0100
 Subject: [PATCH 2/7] platform: Move Lenovo platform drivers to

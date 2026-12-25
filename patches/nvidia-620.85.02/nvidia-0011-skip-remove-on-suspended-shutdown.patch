@@ -19,7 +19,7 @@ Signed-off-by: Peter Favrholdt <linux@how.dk>
 diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
 --- a/kernel-open/nvidia/nv-pci.c
 +++ b/kernel-open/nvidia/nv-pci.c
-@@ -1969,6 +1969,23 @@
+@@ -1969,6 +1969,22 @@
          return;
      }
  
@@ -36,7 +36,6 @@ diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
 +#ifdef CONFIG_PCI
 +        pci_clear_master(pci_dev);
 +#endif
-+        udelay(1);
 +        return;
 +    }
 +

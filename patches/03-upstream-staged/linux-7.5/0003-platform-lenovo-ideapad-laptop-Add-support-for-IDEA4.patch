@@ -1,4 +1,4 @@
-From 73e25c6d68fae72e54c8742c134eb87eaa51e900 Mon Sep 17 00:00:00 2001
+From f705f7a76a00648ec9745d62999978fc62fb22a2 Mon Sep 17 00:00:00 2001
 From: Peter Favrholdt <linux@how.dk>
 Date: Thu, 24 Dec 2026 14:48:01 +0100
 Subject: [PATCH 3/7] platform/lenovo: ideapad-laptop: Add support for IDEA4003

@@ -1,4 +1,4 @@
-From f1657b3d2e5b7856e57313ad77cdc5aa4ece456b Mon Sep 17 00:00:00 2001
+From 9dc5fdd8cf688a071dfba0002fe98f5f442112a2 Mon Sep 17 00:00:00 2001
 From: Peter Favrholdt <linux@how.dk>
 Date: Fri, 25 Dec 2026 20:31:31 +0100
 Subject: [PATCH 5/7] platform/lenovo: wmi-other: Add IDEA4003 to battery hook
