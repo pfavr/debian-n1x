@@ -1,0 +1,53 @@
+From 12bab36f201eb5c28038d21e1ada163cd99546f4 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Fri, 25 Dec 2026 20:31:32 +0100
+Subject: [PATCH 7/7] platform/lenovo: wmi-gamezone: Probe thermal mode when
+ SmartFan version query returns 0
+
+On the Lenovo Yoga Pro 9 15N1X11 (83SR), GZFD.WMAA stubs method 0x2B
+(LWMI_GZ_METHOD_ID_SMARTFAN_SUP) to Return (Zero) even though methods
+0x2C (SMARTFAN_SET) and 0x2D (SMARTFAN_GET) are fully implemented and
+backed by the embedded controller thermal mode register.
+
+When SMARTFAN_SUP returns a version < 1, probe lwmi_gz_thermal_mode_get()
+and register the low-power, balanced, and performance platform profiles
+if a valid quiet/balanced/performance mode is returned, while keeping the
+custom profile gated behind profile_support_ver >= 1.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ drivers/platform/lenovo/wmi-gamezone.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/platform/lenovo/wmi-gamezone.c b/drivers/platform/lenovo/wmi-gamezone.c
+index 94a57b0160..cb6d2ac053 100644
+--- a/drivers/platform/lenovo/wmi-gamezone.c
++++ b/drivers/platform/lenovo/wmi-gamezone.c
+@@ -331,13 +331,21 @@ static int lwmi_gz_platform_profile_probe(void *drvdata, unsigned long *choices)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (profile_support_ver < 1)
+-		return -ENODEV;
++	if (profile_support_ver < 1) {
++		enum thermal_mode mode;
++
++		ret = lwmi_gz_thermal_mode_get(priv->wdev, &mode);
++		if (ret || (mode != LWMI_GZ_THERMAL_MODE_QUIET &&
++			    mode != LWMI_GZ_THERMAL_MODE_BALANCED &&
++			    mode != LWMI_GZ_THERMAL_MODE_PERFORMANCE))
++			return -ENODEV;
++	}
+ 
+ 	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
+ 	set_bit(PLATFORM_PROFILE_BALANCED, choices);
+ 	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+-	set_bit(PLATFORM_PROFILE_CUSTOM, choices);
++	if (profile_support_ver >= 1)
++		set_bit(PLATFORM_PROFILE_CUSTOM, choices);
+ 
+ 	priv->extreme_supported = lwmi_gz_extreme_supported(profile_support_ver);
+ 	if (priv->extreme_supported)
+-- 
+2.55.0
+

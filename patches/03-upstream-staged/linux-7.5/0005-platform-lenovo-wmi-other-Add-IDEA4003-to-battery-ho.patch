@@ -1,0 +1,37 @@
+From f1657b3d2e5b7856e57313ad77cdc5aa4ece456b Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Fri, 25 Dec 2026 20:31:31 +0100
+Subject: [PATCH 5/7] platform/lenovo: wmi-other: Add IDEA4003 to battery hook
+ deconfliction list
+
+Arm64 Lenovo laptops with IDEA4003 implement GBMD/SBMC battery
+conservation mode via ideapad-laptop just like VPC2004 systems. Without
+IDEA4003 in lwmi_psy_deconflict_list[], lenovo-wmi-other also tries to
+register a battery extension on BAT0 and fails at boot with:
+
+  ACPI: battery: hook failed to load: Lenovo WMI Other Battery Extension
+
+Add IDEA4003 alongside VPC2004 in lwmi_psy_deconflict_list[] so
+lenovo-wmi-other yields battery hook registration to ideapad-laptop.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ drivers/platform/lenovo/wmi-other.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/platform/lenovo/wmi-other.c b/drivers/platform/lenovo/wmi-other.c
+index a1ed4885bf..498be0a103 100644
+--- a/drivers/platform/lenovo/wmi-other.c
++++ b/drivers/platform/lenovo/wmi-other.c
+@@ -970,7 +970,7 @@ struct lwmi_psy_deconflict {
+ static const struct lwmi_psy_deconflict lwmi_psy_deconflict_list[] = {
+ #if IS_ENABLED(CONFIG_IDEAPAD_LAPTOP)
+ 	{
+-		.hids = LWMI_PSY_DECONFLICT_STRS("VPC2004"),
++		.hids = LWMI_PSY_DECONFLICT_STRS("VPC2004", "IDEA4003"),
+ 		.methods = LWMI_PSY_DECONFLICT_STRS("GBMD", "SBMC"),
+ 	},
+ #endif /* IS_ENABLED(CONFIG_IDEAPAD_LAPTOP) */
+-- 
+2.55.0
+

@@ -1,0 +1,49 @@
+From 3ed4c6882dda4d8d35513a5bdbfe8b797a725db3 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Fri, 25 Dec 2026 20:31:31 +0100
+Subject: [PATCH 6/7] platform/lenovo: wmi-other: Expose read-only fan RPM
+ channels without min/max data
+
+Some Lenovo laptops (including the Yoga Pro 9 15N1X11) expose live fan
+speed telemetry via capdata00 (LWMI_SUPP_GET) without populating a
+LENOVO_FAN_TEST_DATA WMI block for min_rpm/max_rpm constraints.
+
+Because min_rpm and max_rpm are only required for writable fan speed
+target tuning (LWMI_SUPP_SET), clear LWMI_SUPP_SET instead of hiding the
+entire fan channel when LWMI_SUPP_GET is supported.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ drivers/platform/lenovo/wmi-other.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/platform/lenovo/wmi-other.c b/drivers/platform/lenovo/wmi-other.c
+index 498be0a103..a47c595e2f 100644
+--- a/drivers/platform/lenovo/wmi-other.c
++++ b/drivers/platform/lenovo/wmi-other.c
+@@ -521,10 +521,18 @@ static void lwmi_om_hwmon_add(struct lwmi_om_priv *priv)
+ 
+ 		if (!expose_all_fans &&
+ 		    (priv->fan_info[i].min_rpm < 0 || priv->fan_info[i].max_rpm < 0)) {
+-			dev_dbg(&priv->wdev->dev, "missing RPM constraint for fan%d, hiding\n",
+-				LWMI_FAN_ID(i));
+-			priv->fan_info[i].supported = 0;
+-			valid--;
++			if (priv->fan_info[i].supported & LWMI_SUPP_GET) {
++				dev_dbg(&priv->wdev->dev,
++					"missing RPM constraint for fan%d, disabling tuning\n",
++					LWMI_FAN_ID(i));
++				priv->fan_info[i].supported &= ~LWMI_SUPP_SET;
++			} else {
++				dev_dbg(&priv->wdev->dev,
++					"missing RPM constraint for fan%d, hiding\n",
++					LWMI_FAN_ID(i));
++				priv->fan_info[i].supported = 0;
++				valid--;
++			}
+ 		}
+ 	}
+ 
+-- 
+2.55.0
+

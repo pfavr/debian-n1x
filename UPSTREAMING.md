@@ -31,13 +31,17 @@ reach mainline Linux:
 1. **`0001-nvme-pci-Use-simple-suspend-on-NVIDIA-N1x-laptops.patch`** (and `linux-7.5/` rebase)
    * **Target:** `linux-nvme@lists.infradead.org` (`drivers/nvme/host/pci.c`)
    * **Why staged:** Selects `NVME_QUIRK_SIMPLE_SUSPEND` via ACPI (`NVDA6210` + `NVDA0200`) across all NVIDIA N1X laptops (measured `0.94 W` average system drain over 45.8 min `s2idle` on `83SR`). Held until N1X `Standby-DRIPS` (`NVDA6210`) lands in mainline so the patch solves a reproducible bug on a vanilla mainline kernel.
-2. **`linux-7.5/0001..0003` — `platform/lenovo` ARM64 & `IDEA4003` enablement series**
+2. **`linux-7.5/0001..0007` — `platform/lenovo` ARM64 & `IDEA4003` enablement series**
    * **Target:** `platform-driver-x86@vger.kernel.org` (`pdx86/for-next`, Linux `7.5+`)
    * **Commits:**
-     1. `platform/x86: ideapad-laptop: Drop unused i8042 dependency`
-     2. `platform/x86: Move Lenovo drivers to drivers/platform/lenovo` (mirroring `drivers/platform/asus`, enabling `lenovo-wmi-gamezone`, `lenovo-wmi-other`, `ideapad-laptop`, etc. on `ARM64` now that `ACPI_WMI` is arch-independent in `7.5`)
-     3. `platform/lenovo: ideapad-laptop: Add IDEA4003 support` (`GBMD`/`SBMC` 80% battery conservation mode + `SW_CAMERA_LENS_COVER` privacy switch)
-   * **Why staged:** `IDEA4003.GBMD()` and `WMIU` notifications depend on the N1X `ARM FFH offset 0x4` EC OpRegion handler (`1010-n1x-ffa-ec.patch`). Ready to send as soon as N1X FFA EC support is posted upstream.
+     1. `platform/x86: ideapad-laptop: Drop unused SERIO_I8042 dependency`
+     2. `platform: Move Lenovo platform drivers to drivers/platform/lenovo` (mirroring `drivers/platform/asus`, enabling `ideapad-laptop`, `lenovo-wmi-gamezone`, `lenovo-wmi-other`, etc. on `ARM64` now that `ACPI_WMI` is arch-independent in `7.5`)
+     3. `platform/lenovo: ideapad-laptop: Add support for IDEA4003 ACPI VPC` (`GBMD`/`SBMC` 80% battery conservation mode + `SW_CAMERA_LENS_COVER` privacy switch)
+     4. `platform/lenovo: ideapad-laptop: Support WMI keyboard backlight OSD events` (`0x40..0x43` tristate-auto `platform::kbd_backlight` notifications)
+     5. `platform/lenovo: wmi-other: Add IDEA4003 to battery hook deconfliction list` (yields battery hook registration cleanly to `ideapad-laptop`)
+     6. `platform/lenovo: wmi-other: Expose read-only fan RPM channels without min/max data` (exposes `fan1`/`fan2` RPM via `LWMI_SUPP_GET` when `LENOVO_FAN_TEST_DATA` is absent)
+     7. `platform/lenovo: wmi-gamezone: Probe thermal mode when SmartFan version query returns 0` (registers `low-power`/`balanced`/`performance` `platform_profile` via `SMARTFAN_GET` when `0x2B` is stubbed to `0`)
+   * **Why staged:** `IDEA4003.GBMD()` and `WMIU`/`GZFD` notifications depend on the N1X `ARM FFH offset 0x4` EC OpRegion handler (`1010-n1x-ffa-ec.patch`). Ready to send as soon as N1X FFA EC support is posted upstream (patches 6 and 7 are also pure WMI improvements useful on x86 Lenovo models).
 
 ---
 
@@ -58,7 +62,7 @@ reach mainline Linux:
 * **`01-n1x-soc-base/`:** Core NVIDIA/MediaTek N1X SoC enablement patches curated from the DGX Spark / Ubuntu / Omarchy N1X kernel stack (with all non-N1X Qualcomm/CachyOS patches and superseded `1012`/`1119` DMI quirks removed).
 * **`patches/linux-7.5/` & `config/config.n1x-arm64-7.5`:** Forward-port onto Linux `7.5` (`19ccdec18fd3`), verifying what has already merged in mainline `7.5`:
   * ARM64 `FFixedHW` FF-A Direct Req2 (`drivers/acpi/arm64/ffh.c`, `offset == 2`)
-  * Architecture-independent `CONFIG_ACPI_WMI`, allowing our staged 3-patch `drivers/platform/lenovo/` (`ideapad-laptop` `IDEA4003` + `lenovo-wmi-gamezone` + `lenovo-wmi-other`) series to replace the local `lenovo-arm64-vpc` driver
+  * Architecture-independent `CONFIG_ACPI_WMI`, allowing our staged 7-patch `drivers/platform/lenovo/` (`ideapad-laptop` `IDEA4003` + `lenovo-wmi-gamezone` + `lenovo-wmi-other`) series to replace the local `lenovo-arm64-vpc` driver
   * `sbsa_gwdt` system sleep PM ops, `cppc_cpufreq` `auto_sel` hotplug save/restore, `ucsi_init_work` `-EAGAIN` retry (`1083`), and `tb_apple_add_links` cleanup
-* **`nvidia-620.85.02/`:** Patches against `NVIDIA/open-gpu-kernel-modules` `620.85.02` enabling OLED eDP AUX brightness, USB4 DisplayPort link retraining, `GB20B` `s2idle` / hibernation stability, and Linux `7.4`/`7.5` API compatibility (`nvidia-0014-linux-7.5-compat.patch`: 6-arg `dma_fence_init`, `struct proc_ops` `.proc_show`/`.proc_write_buf`, and `dma_buf_map_sgt`/`dma_buf_unmap_sgt`).
-* **Camera (`n1x_cam`):** Maintained separately in **[`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera)** (includes modular `upstream/` `linux-media` RFC layout; verified with DKMS on both `7.3.6-n1x-debian` and `7.4.0-7.5pre-n1x-debian`).
+* **`nvidia-620.85.02/`:** Patches against `NVIDIA/open-gpu-kernel-modules` `620.85.02` enabling OLED eDP AUX brightness with DisplayID 2.0 Type VII luminance range parsing (`4.0..507.5 nits` in `nvidia-0003`), `nvidia-drm` CP topology workqueue deferral fixing the 3-second DPMS `Flip event timeout on head 0` / `mode_config.mutex` deadlock (`nvidia-0015`, prepared for upstream PR to `NVIDIA/open-gpu-kernel-modules`), USB4 DisplayPort link retraining, `GB20B` `s2idle` / hibernation stability, and Linux `7.4`/`7.5` API compatibility (`nvidia-0014-linux-7.5-compat.patch`: 6-arg `dma_fence_init`, `struct proc_ops` `.proc_show`/`.proc_write_buf`, and `dma_buf_map_sgt`/`dma_buf_unmap_sgt`).
+* **Camera (`n1x_cam`):** Maintained separately in **[`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera)** (`1.1.0-3` with symmetric idle power-off across `s2idle` and modular `upstream/` `linux-media` RFC layout; verified with DKMS on both `7.4.0-7.5pre-n1x-debian` and `7.3.6-n1x-debian`).

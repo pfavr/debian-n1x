@@ -71,7 +71,7 @@ new file mode 100644
 + *   sensors spbm-*
 + *   cat /sys/class/hwmon/hwmonN/power1_input   # microwatts
 + *
-+ * Discovered by reverse-engineering the DSDT _DSM for NVDA8800.
++ * Derived from the ACPI DSDT _DSM definition for NVDA8800.
 + * No upstream driver exists as of kernel 7.0.
 + */
 +

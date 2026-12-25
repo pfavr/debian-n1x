@@ -1,0 +1,114 @@
+From 2f2bd76714f8e2b932f9752eb3f38cc951d9ecb3 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Fri, 25 Dec 2026 20:31:31 +0100
+Subject: [PATCH 4/7] platform/lenovo: ideapad-laptop: Support WMI keyboard
+ backlight OSD events
+
+On Lenovo laptops with IDEA4003 (such as the Yoga Pro 9 15N1X11), the
+embedded controller manages the tristate/auto keyboard backlight directly
+on Fn+Space and reports state transitions over the Lenovo WMI event GUID
+(8FC0DE0C-B4E4-43FD-B0F3-8871711C1294) using event codes 0x40..0x43
+(Off, Low, High, Auto), without exposing legacy HALS/SALS or KBLC ACPI
+methods.
+
+Register platform::kbd_backlight in tristate-auto mode when the WMI
+event GUID is present without VPC EC or ACPI keyboard backlight methods,
+and notify LED triggers and userspace OSDs via
+led_classdev_notify_brightness_hw_changed() on events 0x40..0x43.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ drivers/platform/lenovo/ideapad-laptop.c | 42 ++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/drivers/platform/lenovo/ideapad-laptop.c b/drivers/platform/lenovo/ideapad-laptop.c
+index 830359d99a..de9181178e 100644
+--- a/drivers/platform/lenovo/ideapad-laptop.c
++++ b/drivers/platform/lenovo/ideapad-laptop.c
+@@ -238,6 +238,7 @@ struct ideapad_private {
+ 		bool usb_charging         : 1;
+ 		bool ymc_ec_trigger       : 1;
+ 		bool has_vpc_ec           : 1;
++		bool kbd_bl_wmi_osd       : 1;
+ 	} features;
+ 	struct {
+ 		int initialized; /*  0: initializion pending/ongoing/failed
+@@ -1902,6 +1903,9 @@ static int ideapad_kbd_bl_brightness_parse(struct ideapad_private *priv, unsigne
+ 
+ static int ideapad_kbd_bl_hw_brightness_get(struct ideapad_private *priv)
+ {
++	if (priv->features.kbd_bl_wmi_osd)
++		return priv->kbd_bl.last_hw_brightness;
++
+ 	return ideapad_kbd_bl_kblc(priv, KBD_BL_OP_GET_BRIGHTNESS, 0);
+ }
+ 
+@@ -1927,6 +1931,9 @@ static int ideapad_kbd_bl_hw_brightness_set(struct ideapad_private *priv,
+ {
+ 	int ret;
+ 
++	if (priv->features.kbd_bl_wmi_osd)
++		return 0;
++
+ 	guard(mutex)(&priv->kbd_bl.mutex);
+ 
+ 	ret = ideapad_kbd_bl_kblc(priv, KBD_BL_OP_SET_BRIGHTNESS, hw_brightness);
+@@ -2035,6 +2042,25 @@ static void ideapad_kbd_bl_notify(struct ideapad_private *priv)
+ 	led_classdev_notify_brightness_hw_changed(&priv->kbd_bl.led, brightness);
+ }
+ 
++static void ideapad_kbd_bl_wmi_notify(struct ideapad_private *priv,
++				      unsigned int hw_brightness)
++{
++	int brightness;
++
++	if (unlikely(priv->kbd_bl.initialized <= 0))
++		return;
++
++	guard(mutex)(&priv->kbd_bl.mutex);
++
++	brightness = ideapad_kbd_bl_brightness_parse(priv, hw_brightness);
++	if (brightness < 0 || priv->kbd_bl.last_hw_brightness == hw_brightness)
++		return;
++
++	ideapad_kbd_bl_notify_hw_control(priv, hw_brightness);
++	priv->kbd_bl.last_hw_brightness = hw_brightness;
++	led_classdev_notify_brightness_hw_changed(&priv->kbd_bl.led, brightness);
++}
++
+ static int ideapad_kbd_bl_init(struct ideapad_private *priv)
+ {
+ 	int hw_brightness, err;
+@@ -2739,6 +2765,16 @@ static int ideapad_check_features(struct ideapad_private *priv)
+ 		}
+ 	}
+ 
++#if IS_ENABLED(CONFIG_ACPI_WMI)
++	if (!priv->features.kbd_bl && !priv->features.has_vpc_ec &&
++	    wmi_has_guid("8FC0DE0C-B4E4-43FD-B0F3-8871711C1294")) {
++		priv->features.kbd_bl = true;
++		priv->features.kbd_bl_wmi_osd = true;
++		priv->kbd_bl.type = KBD_BL_TRISTATE_AUTO;
++		priv->kbd_bl.last_hw_brightness = KBD_BL_AUTO_MODE_HW_BRIGHTNESS;
++	}
++#endif
++
+ 	return 0;
+ }
+ 
+@@ -2813,6 +2849,12 @@ static void ideapad_wmi_notify(struct wmi_device *wdev, union acpi_object *data)
+ 		if (data->integer.value == 0x02 || data->integer.value == 0x03)
+ 			ideapad_fn_lock_led_notify(priv, data->integer.value == 0x02);
+ 
++		/* 0x40..0x43 keyboard backlight OSD (Off / Low / High / Auto) */
++		if (data->integer.value >= 0x40 && data->integer.value <= 0x43) {
++			ideapad_kbd_bl_wmi_notify(priv, data->integer.value - 0x40);
++			break;
++		}
++
+ 		ideapad_input_report(priv,
+ 				     data->integer.value | IDEAPAD_WMI_KEY);
+ 
+-- 
+2.55.0
+

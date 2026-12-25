@@ -14,18 +14,18 @@ hardware-verified on the **Lenovo Yoga Pro 9 15N1X11 (`83SR`)**.
 
 | Subsystem | Status | Provided by |
 |---|---|---|
-| **GPU, 3.8K OLED & USB4 Docks** (`GB20B` + eDP AUX brightness + DP tunnels) | Working | `linux-image-7.3.6-n1x-debian` (`620.85.02` open modules) + locally built `nvidia-firmware-n1x-620.85.02` & `nvidia-userspace-n1x` |
+| **GPU, 3.8K OLED & USB4 Docks** (`GB20B` + DisplayID 2.0 `4.0..507.5 nits` eDP AUX brightness + DP tunnels) | Working | `linux-image-7.4.0-7.5pre-n1x-debian` (`620.85.02` open modules + `nvidia-0015` DPMS fix) + locally built `nvidia-firmware-n1x-620.85.02` & `nvidia-userspace-n1x` |
 | **Wi-Fi 7 & Bluetooth 5.4** (MediaTek `MT7925` `14c3:7925`) | Working | Official Debian `firmware-mediatek` + `wireless-regdb` |
 | **Quad-Speaker SoundWire Audio + Stereo DSP/EQ** (`MT8901` + `CS42L43` + `CS35L56` `17aa:3805`) | Working | `n1x-laptop-support` (ALSA UCM2 + WirePlumber rules + `n1x-extract-speaker-firmware` left/right EQ) + Debian `firmware-cirrus` |
-| **Integrated 8 MP / 4K@30fps Webcam** (`MT8991` ISP8 Pass-1 + Pass-2 + `OV08X40`) | Working | [`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera) (`n1x-camera-dkms` + `n1x-extract-camera-firmware`) |
-| **Camera Side Privacy Switch** (`SW_CAMERA_LENS_COVER`) | Working | `lenovo-arm64-vpc` / `ideapad-laptop` (`IDEA4003` + `WMIU` `0xD0`) + `n1x_cam` |
+| **Integrated 8 MP / 4K@30fps Webcam** (`MT8991` ISP8 Pass-1 + Pass-2 + `OV08X40` + idle power-off) | Working | [`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera) (`n1x-camera-dkms` `1.1.0-3` + `n1x-extract-camera-firmware`) |
+| **Camera Side Privacy Switch** (`SW_CAMERA_LENS_COVER`) | Working | Mainline `ideapad-laptop` (`IDEA4003` + `WMIU` `0x0c`/`0x0d` on `7.5`) / `lenovo-arm64-vpc` (`7.3.6`) + `n1x_cam` |
 | **ForcePad + Yoga Pen Gen 2** (`WACF2205` `04F3:3355`) | Working (**Sent upstream**) | `02-upstream-submitted/0001-HID-recognize-Win8-PTPHQA-...` |
 | **Suspend-to-Idle (`s2idle` / DRIPS deep sleep)** | Working (`~0.94 W` measured) | `01-n1x-soc-base` + `03-upstream-staged/0001-nvme-pci-...` |
 | **Full Hibernation (Suspend-to-Disk)** | Working | `04-local-workarounds/0002-iommu-arm-smmu-v3-...` + `nvidia-0011`/`0013` |
 | **SoC Power Limits (`PL1`/`PL2`) & Accurate Thermal Zones** | Working (**Thermal fix sent upstream**) | `02-upstream-submitted/0003-ACPI-thermal-...` + `spbm` hwmon + `n1x-spbm-power` |
-| **Dual-Fan RPM, 80% Battery Care & Keyboard Backlight OSD** | Working | `lenovo-arm64-vpc` (`7.3.6`) / mainline `ideapad-laptop` + `lenovo-wmi-*` (`7.5`) |
+| **Dual-Fan RPM, Thermal Profiles, 80% Battery Care & Keyboard Backlight OSD** | Working | Mainline `ideapad-laptop` + `lenovo-wmi-gamezone` + `lenovo-wmi-other` (`7.5` default) / `lenovo-arm64-vpc` (`7.3.6` fallback) |
 | **CPU CPPC Frequency Scaling** | Working | `n1x-laptop-support` (`71-n1x-cppc.rules`) |
-| **Linux `7.5` Merge-Window Port (`7.4.0-7.5pre-n1x-debian`)** | Built & Packaged | `linux-image-7.4.0-7.5pre-n1x-debian` + `nvidia-0014-linux-7.5-compat.patch` + `n1x-camera-dkms` |
+| **Linux `7.5` Default Kernel (`7.4.0-7.5pre-n1x-debian`) + `7.3.6` Fallback** | Default & Packaged | `linux-image-n1x-debian` -> `linux-image-7.4.0-7.5pre-n1x-debian` (`linux-image-7.3.6-n1x-debian` kept in APT as fallback) |
 
 ---
 
@@ -55,7 +55,7 @@ What `install-debian-n1x.sh` does automatically:
 6. Configures the required N1X kernel command-line parameters in GRUB (`console=tty0 acpi=nospcr initcall_blacklist=simpledrm_platform_driver_init pci=hpbussize=0x20`).
 
 ### 3. Reboot
-Reboot into `7.3.6-n1x-debian` and unplug the external USB keyboard — internal keyboard, ForcePad + stylus, 3.8K OLED brightness, GPU acceleration, stereo DSP speakers, microphone, Wi-Fi 7, `s2idle` sleep, and 4K@30fps webcam are all ready.
+Reboot into `7.4.0-7.5pre-n1x-debian` (Linux `7.5`) and unplug the external USB keyboard — internal keyboard, ForcePad + stylus, 3.8K OLED brightness (`4.0..507.5 nits`), GPU acceleration, thermal profiles (`low-power`/`balanced`/`performance`), dual-fan RPM telemetry, stereo DSP speakers, microphone, Wi-Fi 7, `s2idle` sleep, and 4K@30fps webcam are all ready.
 
 Future kernel, camera DKMS, and platform updates arrive through standard APT:
 ```bash
@@ -73,13 +73,13 @@ sudo apt update && sudo apt upgrade
   ```
 * **Inspect or tune SoC `PL1`/`PL2` power limits:**
   Edit `/etc/default/n1x-spbm-power` and run `sudo n1x-spbm-power apply` (check live telemetry with `n1x-spbm-power status` or `sensors`).
-* **Test the Linux `7.5` merge-window kernel side-by-side (`7.4.0-7.5pre-n1x-debian`):**
-  The default `linux-image-n1x-debian` meta-package tracks the stable `7.3.6-n1x-debian` production kernel, while our forward-ported Linux `7.5` kernel (which replaces `lenovo-arm64-vpc` with our staged mainline `drivers/platform/lenovo/` `ideapad-laptop` `IDEA4003` + `lenovo-wmi-*` series and adds Linux `7.5` compatibility for NVIDIA `620.85.02`) can be installed side-by-side from APT:
+* **Install the Linux `7.3.6` fallback kernel side-by-side (`7.3.6-n1x-debian`):**
+  The default `linux-image-n1x-debian` meta-package tracks our Linux `7.5` kernel (`7.4.0-7.5pre-n1x-debian`, using mainline `drivers/platform/lenovo/` `ideapad-laptop` `IDEA4003` + `lenovo-wmi-*`). Our `7.3.6-n1x-debian` kernel remains available in APT as an optional side-by-side fallback:
   ```bash
-  sudo apt-get install linux-image-7.4.0-7.5pre-n1x-debian linux-headers-7.4.0-7.5pre-n1x-debian
+  sudo apt-get install linux-image-7.3.6-n1x-debian linux-headers-7.3.6-n1x-debian
   ```
 * **Custom `systemd-boot` dual-boot setups:**
-  If you manage `systemd-boot` manually instead of GRUB, pass these kernel parameters in your boot entry:
+  If you manage `systemd-boot` manually instead of GRUB (note that with a separate ESP `/efi` and XBOOTLDR `/boot`, `systemd-boot` reads `default` from `/efi/loader/loader.conf`), pass these kernel parameters in your boot entry:
   ```text
   console=tty0 acpi=nospcr initcall_blacklist=simpledrm_platform_driver_init pci=hpbussize=0x20
   ```
@@ -92,7 +92,7 @@ See **[UPSTREAMING.md](UPSTREAMING.md)** for full details and live `lore.kernel.
 
 * **`patches/01-n1x-soc-base/`** — Core NVIDIA/MediaTek N1X SoC enablement patches (`NVDA*` pinctrl, I2C, SPI, xHCI v2, FFA EC, Power Wrap, SoundWire, USB4/Thunderbolt, GPU SMMU). Dropped piece by piece as NVIDIA lands N1X SoC support in mainline.
 * **`patches/02-upstream-submitted/`** — Mainline patches already submitted by us to `lore.kernel.org` (ForcePad/Pen `0x000d00c5` HID Digitizers PTPHQA series + `ACPI: thermal` N1X `PSYS`/`PSOC` power zone filter).
-* **`patches/03-upstream-staged/`** — Mainline-ready patches waiting for NVIDIA's base N1X ACPI platform drivers to land upstream (`nvme-pci` simple suspend on `NVDA6210`+`NVDA0200`, plus the `linux-7.5/` 3-patch `drivers/platform/lenovo/` `ideapad-laptop` `IDEA4003` ARM64 series).
+* **`patches/03-upstream-staged/`** — Mainline-ready patches waiting for NVIDIA's base N1X ACPI platform drivers to land upstream (`nvme-pci` simple suspend on `NVDA6210`+`NVDA0200`, plus the `linux-7.5/` 7-patch `drivers/platform/lenovo/` ARM64 + `IDEA4003` series).
 * **`patches/04-local-workarounds/`** — Temporary local glue (`83SR` `_OSI`, `arm-smmu-v3` hibernate restore awaiting Pranjal Shrivastava's upstream sleep series, `xhci-mtk-v2` sleep fix, `spbm` hwmon, and `7.3.x` `lenovo-arm64-vpc`).
 
 ---

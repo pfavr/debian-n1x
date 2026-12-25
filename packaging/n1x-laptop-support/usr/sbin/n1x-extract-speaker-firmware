@@ -9,6 +9,10 @@ into /usr/lib/firmware/cirrus/ under the exact 17aa3805 filenames requested by
 Linux's cs35l56 / wm_adsp driver, and links the matching v3.13.4 DSP firmware
 from Debian's official firmware-cirrus package.
 
+Intended strictly for local hardware interoperability on the user's own
+licensed device (EU Directive 2009/24/EC Art. 5-6). Do not redistribute the
+extracted vendor tuning binaries.
+
 Usage:
     sudo n1x-extract-speaker-firmware --auto
     sudo n1x-extract-speaker-firmware /mnt/windows

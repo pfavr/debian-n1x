@@ -1,7 +1,7 @@
-From 824d3224032ff781a02bd48a51599e181f24beb9 Mon Sep 17 00:00:00 2001
+From 1c252974785a2edfb653a4fefee5201ad812d011 Mon Sep 17 00:00:00 2001
 From: Peter Favrholdt <linux@how.dk>
 Date: Thu, 24 Dec 2026 14:48:01 +0100
-Subject: [PATCH 2/3] platform: Move Lenovo platform drivers to
+Subject: [PATCH 2/7] platform: Move Lenovo platform drivers to
  drivers/platform/lenovo
 
 Following the same layout as drivers/platform/asus, move the Lenovo
@@ -64,10 +64,10 @@ Signed-off-by: Peter Favrholdt <linux@how.dk>
  rename drivers/platform/{x86 => }/lenovo/yogabook.c (100%)
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 13dfb6e45c..51d84c1e11 100644
+index f5e41ccacb..584117fd84 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -12944,7 +12944,7 @@ M:	Ike Panhc <ikepanhc@gmail.com>
+@@ -12953,7 +12953,7 @@ M:	Ike Panhc <ikepanhc@gmail.com>
  L:	platform-driver-x86@vger.kernel.org
  S:	Maintained
  W:	http://launchpad.net/ideapad-laptop
@@ -76,7 +76,7 @@ index 13dfb6e45c..51d84c1e11 100644
  
  IDEAPAD LAPTOP SLIDEBAR DRIVER
  M:	Andrey Moiseev <o2g.org.ru@gmail.com>
-@@ -15329,13 +15329,13 @@ L:	platform-driver-x86@vger.kernel.org
+@@ -15338,13 +15338,13 @@ L:	platform-driver-x86@vger.kernel.org
  S:	Maintained
  F:	Documentation/wmi/devices/lenovo-wmi-gamezone.rst
  F:	Documentation/wmi/devices/lenovo-wmi-other.rst
@@ -92,7 +92,7 @@ index 13dfb6e45c..51d84c1e11 100644
  
  LENOVO HID drivers
  M:	Derek J. Clark <derekjohn.clark@gmail.com>
-@@ -15353,7 +15353,7 @@ M:	Dave Carey <carvsdriver@gmail.com>
+@@ -15362,7 +15362,7 @@ M:	Dave Carey <carvsdriver@gmail.com>
  L:	platform-driver-x86@vger.kernel.org
  S:	Maintained
  F:	Documentation/ABI/testing/sysfs-driver-lenovo-yb9-kbdock
@@ -101,7 +101,7 @@ index 13dfb6e45c..51d84c1e11 100644
  
  LENOVO YOGA SLIM 7X GEN 11 EMBEDDED CONTROLLER DRIVER
  M:	Oleg Keri <okerixx@gmail.com>
-@@ -28281,7 +28281,7 @@ S:	Maintained
+@@ -28327,7 +28327,7 @@ S:	Maintained
  W:	http://ibm-acpi.sourceforge.net
  W:	http://thinkwiki.org/wiki/Ibm-acpi
  T:	git git://repo.or.cz/linux-2.6/linux-acpi-2.6/ibm-acpi-2.6.git
@@ -110,7 +110,7 @@ index 13dfb6e45c..51d84c1e11 100644
  
  THINKPAD T14S EMBEDDED CONTROLLER DRIVER
  M:	Sebastian Reichel <sre@kernel.org>
-@@ -28294,7 +28294,7 @@ M:	Mark Pearson <mpearson-lenovo@squebb.ca>
+@@ -28340,7 +28340,7 @@ M:	Mark Pearson <mpearson-lenovo@squebb.ca>
  L:	platform-driver-x86@vger.kernel.org
  S:	Maintained
  F:	Documentation/ABI/testing/sysfs-class-firmware-attributes
