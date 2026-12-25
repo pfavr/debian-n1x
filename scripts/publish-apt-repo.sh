@@ -129,4 +129,14 @@ for meta in Packages Packages.gz Release Release.gpg InRelease; do
   upload_asset "$APT_DIR/$meta" 1
 done
 
+# Prune superseded .deb revisions after the new Packages/InRelease is live
+while IFS=' ' read -r aid aname; do
+  [[ -n "$aid" && "$aname" == *.deb ]] || continue
+  if [[ ! -f "$APT_DIR/$aname" ]]; then
+    echo "  -> Pruning superseded release asset $aname..."
+    gh api -X DELETE "repos/${REPO}/releases/assets/${aid}" >/dev/null || true
+  fi
+done < <(gh api "repos/${REPO}/releases/${REL_ID}/assets?per_page=100" \
+  --jq '.[] | "\(.id) \(.name)"' || true)
+
 echo "==> APT Repository published: https://github.com/${REPO}/releases/download/${TAG}"

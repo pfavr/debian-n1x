@@ -91,6 +91,11 @@ apt-get install -y \
   linux-headers-n1x-debian \
   n1x-camera-dkms
 
+# Install KDE Wallet PAM module if Plasma screenlocker is present
+if dpkg-query -W -f='${Status}\n' libkscreenlocker6 2>/dev/null | grep -q "install ok installed"; then
+  apt-get install -y libpam-kwallet5 || true
+fi
+
 echo "==> [5/6] Extracting speaker DSP/EQ and camera CCU firmware from Windows partition (if present)..."
 if command -v n1x-extract-speaker-firmware >/dev/null 2>&1; then
   n1x-extract-speaker-firmware --auto || \

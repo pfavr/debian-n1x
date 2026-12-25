@@ -1,39 +1,19 @@
-From 837d5c44d682798ae1afb9a04fb1ed48a04ee181 Mon Sep 17 00:00:00 2001
 From: Spencer Bull <spencer@omarchy.org>
-Date: Sun, 4 Oct 2026 02:15:06 -0500
-Subject: [PATCH] nvkms: set eDP 1.5 OLED panels' brightness as a target
- luminance
+Subject: [PATCH] nvkms: set eDP 1.5 OLED panels' brightness as a target luminance
 
-nvKmsSetBacklight() only asks RM to set the brightness, and RM leaves it
-to the GPU firmware, which sets an internal eDP panel's brightness as a
-PWM signal or a level in the VESA eDP backlight registers. The OLED
-panel of the Dell XPS 16 (NVIDIA N1x, DX16263) has no PWM input and
-ignores that level: the firmware switches it to DPCD mode and writes the
-level, and the panel stays as it is. The brightness keys moved the
-backlight device and the OSD, and nothing else.
+Set internal eDP 1.5 OLED panels without PWM input using DPCD target luminance
+in millinits, parsing VESA DisplayID 2.0 Luminance Range (tag 0x2e, IEEE-754
+fp16, e.g. 4.0..507.5 nits on Lenovo Yoga Pro 9 15N1X11 83SR) with 20..400 nits
+fallback, and avoid issuing RM/DPCD AUX transactions while the connector is
+inactive (DPMS off) so dead-sink AUX timeouts cannot stall nvkms_lock and cause
+flip event timeouts.
 
-The panel is eDP 1.5 and takes a target luminance in nits. For internal
-eDP 1.5 panels without a PWM input that support luminance control, set
-the brightness that way after RM has, as the kernel's drm_edp_backlight
-helpers do for i915 and amdgpu: luminance control on, target 20 to 400
-nits. Read it back from the panel for actual_brightness, and set it
-again after a modeset brings the panel back up, since the panel forgets
-it when powered off. Panels that take a PWM signal or only a level are
-left to the firmware.
+Co-developed-by: Peter Favrholdt <linux@how.dk>
+Signed-off-by: Peter Favrholdt <linux@how.dk>
 ---
- src/nvidia-modeset/include/nvkms-private.h |   3 +
- src/nvidia-modeset/include/nvkms-rm.h      |   3 +
- src/nvidia-modeset/include/nvkms-types.h   |  10 ++
- src/nvidia-modeset/src/nvkms-modeset.c     |   3 +
- src/nvidia-modeset/src/nvkms-rm.c          |   7 +
- src/nvidia-modeset/src/nvkms.c             | 199 ++++++++++++++++++++-
- 6 files changed, 224 insertions(+), 1 deletion(-)
-
-diff --git a/src/nvidia-modeset/include/nvkms-private.h b/src/nvidia-modeset/include/nvkms-private.h
-index 5077486..d6d861c 100644
 --- a/src/nvidia-modeset/include/nvkms-private.h
 +++ b/src/nvidia-modeset/include/nvkms-private.h
-@@ -76,6 +76,9 @@ const NVEvoApiHandlesRec *nvGetSurfaceHandlesFromOpenDevConst(
+@@ -76,6 +76,9 @@
  
  void nvKmsServiceNonStallInterrupt(void *dataPtr, NvU32 dataU32);
  
@@ -43,11 +23,9 @@ index 5077486..d6d861c 100644
  #ifdef __cplusplus
  };
  #endif
-diff --git a/src/nvidia-modeset/include/nvkms-rm.h b/src/nvidia-modeset/include/nvkms-rm.h
-index 0385bf3..d4ae7bf 100644
 --- a/src/nvidia-modeset/include/nvkms-rm.h
 +++ b/src/nvidia-modeset/include/nvkms-rm.h
-@@ -36,6 +36,9 @@ extern "C" {
+@@ -36,6 +36,9 @@
  #define NVKMS_RM_HANDLE_SPACE_DEVICE(_i)    ((_i) + 1)
  #define NVKMS_RM_HANDLE_SPACE_FRAMELOCK(_i) (NV_MAX_DEVICES + (_i) + 1)
  
@@ -57,32 +35,36 @@ index 0385bf3..d4ae7bf 100644
  NvBool nvWriteDPCDReg(NVConnectorEvoPtr pConnectorEvo,
                        NvU32 dpcdAddr,
                        NvU8 dpcdData);
-diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
-index f0e917d..655a2a4 100644
 --- a/src/nvidia-modeset/include/nvkms-types.h
 +++ b/src/nvidia-modeset/include/nvkms-types.h
-@@ -2175,6 +2175,16 @@ typedef struct _NVDispEvoRec {
- 
+@@ -2205,6 +2205,24 @@
      struct nvkms_backlight_device *backlightDevice;
  
-+    /*
-+     * The last brightness set over AUX on an internal panel without a PWM
-+     * input, to set again after a modeset powers the panel back on.
+     /*
++     * Cached eDP 1.5 AUX luminance capability, EDID DisplayID 2.0 luminance
++     * range (in millinits), and last requested brightness for internal panels
++     * without a PWM input, so DPMS-off backlight queries/updates never touch a
++     * powered-down AUX channel under nvkms_lock and modesets restore it cleanly.
 +     */
 +    struct {
++        NvBool probed;
++        NvBool supported;
++        NvBool edidParsed;
 +        NvBool set;
++        NvU8 cap2;
 +        NvU32 displayId;
 +        NvU32 brightness;
++        NvU32 minMillinits;
++        NvU32 maxMillinits;
 +    } auxBacklight;
 +
-     /*
++    /*
       * Per-API-head RG semaphore callback lists for vblank interrupts with
       * precise timestamp tracking. This uses RG (Raster Generator) semaphore
-diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
-index f51f97b..81c6d27 100644
+      * which provides deterministic, regular interrupt positioning within each
 --- a/src/nvidia-modeset/src/nvkms-modeset.c
 +++ b/src/nvidia-modeset/src/nvkms-modeset.c
-@@ -2364,6 +2364,9 @@ KickoffModesetUpdateState(
+@@ -2488,6 +2488,9 @@
              if (pConnectorEvo->pDpLibConnector != NULL) {
                  nvDPPostSetMode(pConnectorEvo->pDpLibConnector,
                                  modesetUpdateState);
@@ -92,11 +74,9 @@ index f51f97b..81c6d27 100644
              }  else if (nvConnectorIsDPSerializer(pConnectorEvo)) {
                  nvDPSerializerPostSetMode(pDispEvo, pConnectorEvo);
              } else {
-diff --git a/src/nvidia-modeset/src/nvkms-rm.c b/src/nvidia-modeset/src/nvkms-rm.c
-index 7ad713b..203dde1 100644
 --- a/src/nvidia-modeset/src/nvkms-rm.c
 +++ b/src/nvidia-modeset/src/nvkms-rm.c
-@@ -1501,6 +1501,13 @@ static NvBool ReadDPCDReg(NVConnectorEvoPtr pConnectorEvo,
+@@ -1501,6 +1501,13 @@
      return TRUE;
  }
  
@@ -110,11 +90,9 @@ index 7ad713b..203dde1 100644
  NvBool nvWriteDPCDReg(NVConnectorEvoPtr pConnectorEvo,
                        NvU32 dpcdAddr,
                        NvU8 dpcdData)
-diff --git a/src/nvidia-modeset/src/nvkms.c b/src/nvidia-modeset/src/nvkms.c
-index 4f9b65b..2e493c7 100644
 --- a/src/nvidia-modeset/src/nvkms.c
 +++ b/src/nvidia-modeset/src/nvkms.c
-@@ -7147,12 +7147,199 @@ void nvKmsServiceNonStallInterrupt(void *dataPtr, NvU32 dataU32)
+@@ -6996,12 +6996,367 @@
      nvHsProcessPendingViewportFlips(pDevEvo);
  }
  
@@ -135,67 +113,208 @@ index 4f9b65b..2e493c7 100644
 +#define NV_EDP_PANEL_TARGET_LUMINANCE_VALUE     0x734
 +
 +/*
-+ * Luminance range for panels set in nits: the SDR range of common OLED panels
-+ * (the Dell XPS 16 DX16263's LG panel declares 20 to 400 nits).
++ * Fallback luminance range (in millinits) when the panel's EDID does not
++ * provide a VESA DisplayID 2.0 Luminance Range block (tag 0x2e).
++ * The Dell XPS 16 DX16263's LG panel declares 20 to 400 nits; the Lenovo Yoga
++ * Pro 9 15N1X11 (83SR) Tandem OLED declares 4.0 to 507.5 nits in tag 0x2e.
 + */
-+#define NV_EDP_LUMINANCE_MIN_NITS               20
-+#define NV_EDP_LUMINANCE_MAX_NITS               400
-+#define NV_EDP_LUMINANCE_RANGE_NITS \
-+    (NV_EDP_LUMINANCE_MAX_NITS - NV_EDP_LUMINANCE_MIN_NITS)
++#define NV_EDP_LUMINANCE_DEFAULT_MIN_MILLINITS  20000U
++#define NV_EDP_LUMINANCE_DEFAULT_MAX_MILLINITS  400000U
++#define NV_DISPLAYID_EXT_TAG                    0x70U
++#define NV_DISPLAYID_BLOCK_LUMINANCE_RANGE      0x2eU
++
++/* Convert a positive finite IEEE-754 binary16 (fp16) nit value to millinits. */
++static NvU32 Fp16ToMillinits(NvU16 h)
++{
++    const NvU32 exp = (h >> 10) & 0x1fU;
++    const NvU32 mant = h & 0x3ffU;
++    NvU64 num;
++
++    if ((h & 0x8000U) != 0 || exp == 0x1fU) {
++        return 0;
++    }
++    if (exp == 0) {
++        return (NvU32)(((NvU64)mant * 1000ULL + (1ULL << 23)) >> 24);
++    }
++
++    num = (NvU64)(1024U + mant) * 1000ULL;
++    if (exp >= 25U) {
++        num <<= (exp - 25U);
++        return (num > 0xffffffffULL) ? 0xffffffffU : (NvU32)num;
++    } else {
++        const NvU32 sh = 25U - exp;
++        return (NvU32)((num + (1ULL << (sh - 1U))) >> sh);
++    }
++}
 +
 +/*
-+ * RM leaves the brightness to the GPU firmware, which sets an internal eDP
-+ * panel's brightness as a PWM signal or a level in the VESA eDP backlight
-+ * registers. An eDP 1.5 OLED panel that takes a target luminance can ignore
-+ * that level: on the NVIDIA N1x in the Dell XPS 16 the firmware writes it and
-+ * the panel stays as it is. Return the internal panel's connector when it is
-+ * such a panel, with no PWM input, so nvkms sets its brightness as a target
-+ * luminance, as the kernel's drm_edp_backlight helpers do for i915 and amdgpu.
++ * Parse VESA DisplayID 2.0 Brightness Luminance Range (Data Block 0x2e) from
++ * the panel's cached EDID to obtain its true minimum and full-frame sustained
++ * SDR maximum luminance in millinits.
 + */
-+static NVConnectorEvoPtr GetLuminanceBacklightConnector(NVDispEvoRec *pDispEvo,
-+                                                        NvU32 display_id,
-+                                                        NvU8 *pCap2)
++static NvBool ReadDisplayIdLuminanceRange(NVDispEvoRec *pDispEvo,
++                                          const NVConnectorEvoRec *pConnectorEvo,
++                                          NvU32 *pMinMillinits,
++                                          NvU32 *pMaxMillinits,
++                                          NvBool *pHaveEdid)
 +{
-+    NVConnectorEvoPtr pConnectorEvo, pFound = NULL;
-+    NvU8 rev = 0, cap1 = 0, gcap2 = 0;
++    NVDpyEvoPtr pDpyEvo;
 +
-+    FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
-+        if (nvDpyIdToNvU32(pConnectorEvo->displayId) == display_id) {
-+            pFound = pConnectorEvo;
-+            break;
++    *pHaveEdid = FALSE;
++    *pMinMillinits = NV_EDP_LUMINANCE_DEFAULT_MIN_MILLINITS;
++    *pMaxMillinits = NV_EDP_LUMINANCE_DEFAULT_MAX_MILLINITS;
++
++    FOR_ALL_EVO_DPYS(pDpyEvo, pDispEvo->validDisplays, pDispEvo) {
++        const NvU8 *edid;
++        size_t len, off;
++
++        if (pDpyEvo->pConnectorEvo != pConnectorEvo ||
++            pDpyEvo->edid.buffer == NULL || pDpyEvo->edid.length < 128) {
++            continue;
++        }
++
++        *pHaveEdid = TRUE;
++        edid = pDpyEvo->edid.buffer;
++        len = pDpyEvo->edid.length;
++
++        for (off = 0; off + 128 <= len; off += 128) {
++            const NvU8 *sec = NULL;
++            size_t max_sec = 0, sec_bytes, pos;
++
++            if (off == 0 && pDpyEvo->edid.isNativeDID) {
++                sec = edid;
++                max_sec = 128;
++            } else if (off >= 128 && edid[off] == NV_DISPLAYID_EXT_TAG) {
++                sec = edid + off + 1;
++                max_sec = 127;
++            } else {
++                continue;
++            }
++
++            if ((sec[0] & 0xf0U) != 0x20U) {
++                continue;
++            }
++            sec_bytes = sec[1];
++            if (sec_bytes > max_sec - 5) {
++                continue;
++            }
++
++            for (pos = 4; pos + 3 <= 4 + sec_bytes; ) {
++                const NvU8 db_tag = sec[pos];
++                const NvU8 db_len = sec[pos + 2];
++
++                if (pos + 3 + db_len > 4 + sec_bytes ||
++                    (db_tag == 0 && db_len == 0)) {
++                    break;
++                }
++
++                if (db_tag == NV_DISPLAYID_BLOCK_LUMINANCE_RANGE && db_len >= 6) {
++                    const NvU16 min_fp16 =
++                        (NvU16)sec[pos + 3] | ((NvU16)sec[pos + 4] << 8);
++                    const NvU16 max_sdr_fp16 =
++                        (NvU16)sec[pos + 5] | ((NvU16)sec[pos + 6] << 8);
++                    const NvU32 min_mn = Fp16ToMillinits(min_fp16);
++                    const NvU32 max_mn = Fp16ToMillinits(max_sdr_fp16);
++
++                    if (min_mn >= 100U && max_mn >= 100000U &&
++                        max_mn <= 2000000U && max_mn > min_mn) {
++                        *pMinMillinits = min_mn;
++                        *pMaxMillinits = max_mn;
++                        return TRUE;
++                    }
++                }
++
++                pos += 3 + db_len;
++            }
 +        }
 +    }
 +
-+    if (pFound == NULL || !nvConnectorIsInternal(pFound) ||
-+        pFound->signalFormat != NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) {
-+        return NULL;
-+    }
-+
-+    if (!nvReadDPCDReg(pFound, NV_EDP_DPCD_REV, &rev) ||
-+        !nvReadDPCDReg(pFound, NV_EDP_GENERAL_CAP_1, &cap1) ||
-+        !nvReadDPCDReg(pFound, NV_EDP_BACKLIGHT_ADJUSTMENT_CAP, pCap2) ||
-+        !nvReadDPCDReg(pFound, NV_EDP_GENERAL_CAP_2, &gcap2)) {
-+        return NULL;
-+    }
-+
-+    if (rev < NV_EDP_15 ||
-+        !(cap1 & NV_EDP_TCON_BACKLIGHT_ADJUSTMENT_CAP) ||
-+        (*pCap2 & NV_EDP_BACKLIGHT_BRIGHTNESS_PWM_PIN_CAP) ||
-+        !(gcap2 & NV_EDP_PANEL_LUMINANCE_CONTROL_CAPABLE)) {
-+        return NULL;
-+    }
-+
-+    return pFound;
++    return FALSE;
 +}
 +
-+static NvBool WriteLuminanceBacklight(NVConnectorEvoPtr pConnectorEvo,
-+                                      NvU8 cap2,
++static NVConnectorEvoPtr FindInternalDpConnector(NVDispEvoRec *pDispEvo,
++                                                 NvU32 display_id)
++{
++    NVConnectorEvoPtr pConnectorEvo;
++
++    FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
++        if (nvDpyIdToNvU32(pConnectorEvo->displayId) == display_id) {
++            if (nvConnectorIsInternal(pConnectorEvo) &&
++                pConnectorEvo->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) {
++                return pConnectorEvo;
++            }
++            return NULL;
++        }
++    }
++
++    return NULL;
++}
++
++/*
++ * Probe and cache eDP 1.5 AUX target-luminance support while the internal panel
++ * is active. Never call this when !nvIsConnectorActiveEvo(pConnectorEvo), or
++ * DPCD AUX retries on a powered-down panel will stall nvkms_lock for >3 seconds.
++ */
++static NvBool EnsureLuminanceBacklightProbed(NVDispEvoRec *pDispEvo,
++                                             NVConnectorEvoPtr pConnectorEvo,
++                                             NvU32 display_id)
++{
++    if (pConnectorEvo == NULL || !nvIsConnectorActiveEvo(pConnectorEvo)) {
++        return FALSE;
++    }
++
++    if (!pDispEvo->auxBacklight.probed ||
++        pDispEvo->auxBacklight.displayId != display_id) {
++        NvU8 rev = 0, cap1 = 0, cap2 = 0, gcap2 = 0;
++
++        if (!nvReadDPCDReg(pConnectorEvo, NV_EDP_DPCD_REV, &rev) ||
++            !nvReadDPCDReg(pConnectorEvo, NV_EDP_GENERAL_CAP_1, &cap1) ||
++            !nvReadDPCDReg(pConnectorEvo, NV_EDP_BACKLIGHT_ADJUSTMENT_CAP, &cap2) ||
++            !nvReadDPCDReg(pConnectorEvo, NV_EDP_GENERAL_CAP_2, &gcap2)) {
++            return FALSE;
++        }
++
++        pDispEvo->auxBacklight.probed = TRUE;
++        pDispEvo->auxBacklight.displayId = display_id;
++        pDispEvo->auxBacklight.cap2 = cap2;
++        pDispEvo->auxBacklight.edidParsed = FALSE;
++        pDispEvo->auxBacklight.minMillinits = NV_EDP_LUMINANCE_DEFAULT_MIN_MILLINITS;
++        pDispEvo->auxBacklight.maxMillinits = NV_EDP_LUMINANCE_DEFAULT_MAX_MILLINITS;
++        pDispEvo->auxBacklight.supported =
++            (rev >= NV_EDP_15) &&
++            ((cap1 & NV_EDP_TCON_BACKLIGHT_ADJUSTMENT_CAP) != 0) &&
++            ((cap2 & NV_EDP_BACKLIGHT_BRIGHTNESS_PWM_PIN_CAP) == 0) &&
++            ((gcap2 & NV_EDP_PANEL_LUMINANCE_CONTROL_CAPABLE) != 0);
++    }
++
++    if (pDispEvo->auxBacklight.supported && !pDispEvo->auxBacklight.edidParsed) {
++        NvBool haveEdid = FALSE;
++        NvU32 minMn = NV_EDP_LUMINANCE_DEFAULT_MIN_MILLINITS;
++        NvU32 maxMn = NV_EDP_LUMINANCE_DEFAULT_MAX_MILLINITS;
++
++        ReadDisplayIdLuminanceRange(pDispEvo, pConnectorEvo,
++                                    &minMn, &maxMn, &haveEdid);
++        if (haveEdid) {
++            pDispEvo->auxBacklight.minMillinits = minMn;
++            pDispEvo->auxBacklight.maxMillinits = maxMn;
++            pDispEvo->auxBacklight.edidParsed = TRUE;
++        }
++    }
++
++    return pDispEvo->auxBacklight.supported;
++}
++
++static NvBool WriteLuminanceBacklight(const NVDispEvoRec *pDispEvo,
++                                      NVConnectorEvoPtr pConnectorEvo,
 +                                      NvU32 brightness)
 +{
++    const NvU8 cap2 = pDispEvo->auxBacklight.cap2;
 +    const NvU8 mode = (cap2 & NV_EDP_BACKLIGHT_BRIGHTNESS_AUX_SET_CAP) ?
 +        NV_EDP_BACKLIGHT_CONTROL_MODE_DPCD : NV_EDP_BACKLIGHT_CONTROL_MODE_PWM;
-+    const NvU32 millinits = 1000 * (NV_EDP_LUMINANCE_MIN_NITS +
-+        brightness * NV_EDP_LUMINANCE_RANGE_NITS / 100);
++    const NvU32 minMn = pDispEvo->auxBacklight.minMillinits;
++    const NvU32 rangeMn = pDispEvo->auxBacklight.maxMillinits - minMn;
++    const NvU32 millinits = minMn +
++        (NvU32)(((NvU64)brightness * rangeMn + 50ULL) / 100ULL);
 +    NvU32 i;
 +
 +    if (!nvWriteDPCDReg(pConnectorEvo, NV_EDP_BACKLIGHT_MODE_SET_REGISTER,
@@ -215,11 +334,15 @@ index 4f9b65b..2e493c7 100644
 +}
 +
 +/* Read the brightness back from the panel, while it is in luminance mode. */
-+static NvBool ReadLuminanceBacklight(NVConnectorEvoPtr pConnectorEvo,
++static NvBool ReadLuminanceBacklight(const NVDispEvoRec *pDispEvo,
++                                     NVConnectorEvoPtr pConnectorEvo,
 +                                     NvU32 *pBrightness)
 +{
++    const NvU32 minMn = pDispEvo->auxBacklight.minMillinits;
++    const NvU32 maxMn = pDispEvo->auxBacklight.maxMillinits;
++    const NvU32 rangeMn = maxMn - minMn;
 +    NvU8 mode = 0, b[3] = { 0 };
-+    NvU32 i, nits;
++    NvU32 i, millinits;
 +
 +    if (!nvReadDPCDReg(pConnectorEvo, NV_EDP_BACKLIGHT_MODE_SET_REGISTER, &mode) ||
 +        !(mode & NV_EDP_PANEL_LUMINANCE_CONTROL_ENABLE)) {
@@ -233,32 +356,29 @@ index 4f9b65b..2e493c7 100644
 +        }
 +    }
 +
-+    nits = (b[0] | (b[1] << 8) | (b[2] << 16)) / 1000;
-+    nits = NV_MAX(nits, NV_EDP_LUMINANCE_MIN_NITS);
-+    nits = NV_MIN(nits, NV_EDP_LUMINANCE_MAX_NITS);
-+    *pBrightness = ((nits - NV_EDP_LUMINANCE_MIN_NITS) * 100 +
-+                    NV_EDP_LUMINANCE_RANGE_NITS / 2) /
-+                   NV_EDP_LUMINANCE_RANGE_NITS;
++    millinits = (NvU32)b[0] | ((NvU32)b[1] << 8) | ((NvU32)b[2] << 16);
++    millinits = NV_MAX(millinits, minMn);
++    millinits = NV_MIN(millinits, maxMn);
++    *pBrightness = (NvU32)(((NvU64)(millinits - minMn) * 100ULL +
++                            rangeMn / 2ULL) / rangeMn);
 +    return TRUE;
 +}
 +
 +static NvBool SetLuminanceBacklight(NVDispEvoRec *pDispEvo,
++                                    NVConnectorEvoPtr pConnectorEvo,
 +                                    NvU32 display_id,
 +                                    NvU32 brightness)
 +{
-+    NvU8 cap2 = 0;
-+    NVConnectorEvoPtr pConnectorEvo =
-+        GetLuminanceBacklightConnector(pDispEvo, display_id, &cap2);
 +    static NvBool logged = FALSE;
 +    NvU32 readBack = 0;
 +    NvBool ok;
 +
-+    if (pConnectorEvo == NULL) {
++    if (!EnsureLuminanceBacklightProbed(pDispEvo, pConnectorEvo, display_id)) {
 +        return FALSE;
 +    }
 +
 +    brightness = NV_MIN(brightness, 100);
-+    ok = WriteLuminanceBacklight(pConnectorEvo, cap2, brightness);
++    ok = WriteLuminanceBacklight(pDispEvo, pConnectorEvo, brightness);
 +
 +    if (ok) {
 +        pDispEvo->auxBacklight.set = TRUE;
@@ -268,10 +388,14 @@ index 4f9b65b..2e493c7 100644
 +
 +    if (!logged) {
 +        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
-+                     "Setting the eDP panel's brightness as a target luminance: %u%% %s",
++                     "Setting the eDP panel's brightness as a target luminance (%u.%u..%u.%u nits): %u%% %s",
++                     pDispEvo->auxBacklight.minMillinits / 1000U,
++                     (pDispEvo->auxBacklight.minMillinits % 1000U) / 100U,
++                     pDispEvo->auxBacklight.maxMillinits / 1000U,
++                     (pDispEvo->auxBacklight.maxMillinits % 1000U) / 100U,
 +                     brightness,
 +                     !ok ? "failed" :
-+                     ReadLuminanceBacklight(pConnectorEvo, &readBack) &&
++                     ReadLuminanceBacklight(pDispEvo, pConnectorEvo, &readBack) &&
 +                     readBack == brightness ? "read back" : "not read back");
 +        logged = TRUE;
 +    }
@@ -287,7 +411,6 @@ index 4f9b65b..2e493c7 100644
 +                                  const NVConnectorEvoRec *pConnectorEvo)
 +{
 +    NVConnectorEvoPtr pPanel;
-+    NvU8 cap2 = 0;
 +
 +    if (!pDispEvo->auxBacklight.set ||
 +        nvDpyIdToNvU32(pConnectorEvo->displayId) !=
@@ -295,11 +418,12 @@ index 4f9b65b..2e493c7 100644
 +        return;
 +    }
 +
-+    pPanel = GetLuminanceBacklightConnector(pDispEvo,
-+                                            pDispEvo->auxBacklight.displayId,
-+                                            &cap2);
-+    if (pPanel != NULL) {
-+        WriteLuminanceBacklight(pPanel, cap2, pDispEvo->auxBacklight.brightness);
++    pPanel = FindInternalDpConnector(pDispEvo, pDispEvo->auxBacklight.displayId);
++    if (pPanel != NULL &&
++        EnsureLuminanceBacklightProbed(pDispEvo, pPanel,
++                                       pDispEvo->auxBacklight.displayId)) {
++        WriteLuminanceBacklight(pDispEvo, pPanel,
++                                pDispEvo->auxBacklight.brightness);
 +    }
 +}
 +
@@ -309,39 +433,59 @@ index 4f9b65b..2e493c7 100644
      NV_STATUS status = NV_ERR_INVALID_STATE;
      NVDispEvoRec *pDispEvo = drv_priv;
      NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
-+    NVConnectorEvoPtr pConnectorEvo;
-+    NvU8 cap2 = 0;
- 
-     params.displayId = display_id;
-     params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
-@@ -7166,6 +7353,12 @@ NvBool nvKmsGetBacklight(NvU32 display_id, void *drv_priv, NvU32 *brightness)
-         *brightness = params.brightness;
-     }
- 
-+    pConnectorEvo = GetLuminanceBacklightConnector(pDispEvo, display_id, &cap2);
-+    if (pConnectorEvo != NULL &&
-+        ReadLuminanceBacklight(pConnectorEvo, brightness)) {
++    NVConnectorEvoPtr pConnectorEvo = FindInternalDpConnector(pDispEvo, display_id);
++
++    /*
++     * Never issue RM or DPCD AUX transactions on a powered-down internal eDP
++     * panel (DPMS off): AUX retries on a dead sink stall nvkms_lock for >3s
++     * and starve flip completion events.
++     */
++    if (pConnectorEvo != NULL && !nvIsConnectorActiveEvo(pConnectorEvo)) {
++        *brightness = (pDispEvo->auxBacklight.set &&
++                       pDispEvo->auxBacklight.displayId == display_id) ?
++                      pDispEvo->auxBacklight.brightness : 0;
 +        return TRUE;
 +    }
 +
-     return status == NV_OK;
- }
++    if (EnsureLuminanceBacklightProbed(pDispEvo, pConnectorEvo, display_id)) {
++        if (ReadLuminanceBacklight(pDispEvo, pConnectorEvo, brightness)) {
++            return TRUE;
++        }
++        if (pDispEvo->auxBacklight.set &&
++            pDispEvo->auxBacklight.displayId == display_id) {
++            *brightness = pDispEvo->auxBacklight.brightness;
++            return TRUE;
++        }
++    }
  
-@@ -7175,6 +7368,7 @@ NvBool nvKmsSetBacklight(NvU32 display_id, void *drv_priv, NvU32 brightness)
+     params.displayId = display_id;
+     params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
+@@ -7024,6 +7379,17 @@
      NV_STATUS status = NV_ERR_INVALID_STATE;
      NVDispEvoRec *pDispEvo = drv_priv;
      NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
++    NVConnectorEvoPtr pConnectorEvo = FindInternalDpConnector(pDispEvo, display_id);
 +    NvBool luminance;
++
++    if (pConnectorEvo != NULL && !nvIsConnectorActiveEvo(pConnectorEvo)) {
++        if (pDispEvo->auxBacklight.supported &&
++            pDispEvo->auxBacklight.displayId == display_id) {
++            pDispEvo->auxBacklight.set = TRUE;
++            pDispEvo->auxBacklight.brightness = NV_MIN(brightness, 100);
++        }
++        return TRUE;
++    }
  
      params.displayId  = display_id;
      params.brightness = brightness;
-@@ -7185,7 +7379,10 @@ NvBool nvKmsSetBacklight(NvU32 display_id, void *drv_priv, NvU32 brightness)
+@@ -7034,7 +7400,11 @@
                              NV0073_CTRL_CMD_SPECIFIC_SET_BACKLIGHT_BRIGHTNESS,
                              &params, sizeof(params));
  
 -    return status == NV_OK;
 +    /* After RM, which may have written a level the panel ignores. */
-+    luminance = SetLuminanceBacklight(pDispEvo, display_id, brightness);
++    luminance = SetLuminanceBacklight(pDispEvo, pConnectorEvo,
++                                      display_id, brightness);
 +
 +    return status == NV_OK || luminance;
  }

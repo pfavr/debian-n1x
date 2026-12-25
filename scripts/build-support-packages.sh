@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${OUT:-$ROOT/out}"
 SUP_PKGVER="${SUP_PKGVER:-1.1.0-1}"
 KREL="${KREL:-7.3.6-n1x-debian}"
-META_PKGVER="${META_PKGVER:-7.3.6-n1x-5}"
+META_PKGVER="${META_PKGVER:-7.3.6-n1x-6}"
 MAINTAINER="${MAINTAINER:-Peter Favrholdt <linux@how.dk>}"
 
 mkdir -p "$OUT"
