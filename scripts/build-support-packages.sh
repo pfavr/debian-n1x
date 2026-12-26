@@ -3,9 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${OUT:-$ROOT/out}"
-SUP_PKGVER="${SUP_PKGVER:-1.1.0-2}"
+SUP_PKGVER="${SUP_PKGVER:-1.1.0-3}"
 KREL="${KREL:-7.4.0-7.5pre-n1x-debian}"
-META_PKGVER="${META_PKGVER:-7.5~pre1-n1x-6}"
+META_PKGVER="${META_PKGVER:-7.5~pre1-n1x-7}"
 MAINTAINER="${MAINTAINER:-Peter Favrholdt <linux@how.dk>}"
 
 mkdir -p "$OUT"
@@ -40,6 +40,7 @@ cat > "$STAGE_SUP/DEBIAN/conffiles" <<'EOF'
 /etc/default/n1x-spbm-power
 /etc/modprobe.d/nvidia-n1x.conf
 /etc/modprobe.d/spbm.conf
+/etc/modules-load.d/n1x-audio-led.conf
 /etc/modules-load.d/spbm.conf
 EOF
 
@@ -57,6 +58,7 @@ if [ "$1" = "configure" ]; then
     fi
     if command -v udevadm >/dev/null 2>&1 && [ -d /run/udev ]; then
         udevadm control --reload-rules || true
+        udevadm trigger --action=change --subsystem-match=sound || true
     fi
     if [ ! -f /usr/lib/firmware/cirrus/cs35l56-b0-dsp1-misc-17aa3805-amp1.bin ] && \
        [ ! -f /lib/firmware/cirrus/cs35l56-b0-dsp1-misc-17aa3805-amp1.bin ]; then
@@ -116,7 +118,8 @@ Description: Debian platform integration for NVIDIA N1X laptops (Lenovo Yoga Pro
     (n1x-spbm-power + systemd unit + AC/battery udev trigger)
   - Early-boot initramfs modules (I2C-HID keyboard + NVIDIA KMS) and OLED
     initial backlight helper
-  - MT8901 SoundWire ALSA UCM2 topologies (CS42L43 + CS35L56), WirePlumber
+  - MT8901 SoundWire ALSA UCM2 topologies (CS42L43 + CS35L56) with hardware
+    mic-mute LED integration (snd-ctl-led + platform::micmute), WirePlumber
     device naming, and Lenovo 17aa:3805 CS35L56 stereo DSP/EQ extractor
     (n1x-extract-speaker-firmware)
   - Optional Lenovo Arm64 VPC 80% battery conservation service (IDEA4003)

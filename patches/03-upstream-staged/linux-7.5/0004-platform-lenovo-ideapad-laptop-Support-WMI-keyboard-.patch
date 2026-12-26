@@ -1,4 +1,4 @@
-From 3163c483e68f95867467267b841c8e15c9fff044 Mon Sep 17 00:00:00 2001
+From acd5bddb2035c606fafb19222deea7178a7e4c98 Mon Sep 17 00:00:00 2001
 From: Peter Favrholdt <linux@how.dk>
 Date: Fri, 25 Dec 2026 22:09:32 +0100
 Subject: [PATCH 4/7] platform/lenovo: ideapad-laptop: Support WMI keyboard
@@ -10,19 +10,19 @@ on Fn+Space and reports state transitions over the Lenovo WMI event GUID
 (8FC0DE0C-B4E4-43FD-B0F3-8871711C1294) using event codes 0x40..0x43
 (Off, Low, High, Auto), without exposing ACPI read/write methods.
 
-Lazily register a read-only platform::kbd_backlight LED device on the
-first 0x40..0x43 WMI event (so IDEA4003 models without a backlit keyboard
-never register a false device and sysfs writes do not pretend to control
-the EC), and notify triggers and userspace OSDs via
+Register platform::kbd_backlight at probe time when this WMI event GUID
+is present without EC VPC/KBLC methods (treating software brightness
+writes as no-ops so systemd-backlight and UPower/desktop OSD daemons bind
+cleanly at login), and report hardware state transitions via
 led_classdev_notify_brightness_hw_changed().
 
 Signed-off-by: Peter Favrholdt <linux@how.dk>
 ---
- drivers/platform/lenovo/ideapad-laptop.c | 51 +++++++++++++++++++++++-
- 1 file changed, 50 insertions(+), 1 deletion(-)
+ drivers/platform/lenovo/ideapad-laptop.c | 42 ++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
 
 diff --git a/drivers/platform/lenovo/ideapad-laptop.c b/drivers/platform/lenovo/ideapad-laptop.c
-index 830359d99a..c0740e36fe 100644
+index 830359d99a..b81128f02b 100644
 --- a/drivers/platform/lenovo/ideapad-laptop.c
 +++ b/drivers/platform/lenovo/ideapad-laptop.c
 @@ -238,6 +238,7 @@ struct ideapad_private {
@@ -48,30 +48,12 @@ index 830359d99a..c0740e36fe 100644
  	int ret;
  
 +	if (priv->features.kbd_bl_wmi_osd)
-+		return hw_brightness == priv->kbd_bl.last_hw_brightness ? 0 : -EOPNOTSUPP;
++		return 0;
 +
  	guard(mutex)(&priv->kbd_bl.mutex);
  
  	ret = ideapad_kbd_bl_kblc(priv, KBD_BL_OP_SET_BRIGHTNESS, hw_brightness);
-@@ -2059,7 +2066,8 @@ static int ideapad_kbd_bl_init(struct ideapad_private *priv)
- 
- 	priv->kbd_bl.led.name                    = "platform::" LED_FUNCTION_KBD_BACKLIGHT;
- 	priv->kbd_bl.led.brightness_get          = ideapad_kbd_bl_led_cdev_brightness_get;
--	priv->kbd_bl.led.brightness_set_blocking = ideapad_kbd_bl_led_cdev_brightness_set;
-+	if (!priv->features.kbd_bl_wmi_osd)
-+		priv->kbd_bl.led.brightness_set_blocking = ideapad_kbd_bl_led_cdev_brightness_set;
- 	priv->kbd_bl.led.flags                   = LED_BRIGHT_HW_CHANGED | LED_RETAIN_AT_SHUTDOWN;
- 
- 	switch (priv->kbd_bl.type) {
-@@ -2102,11 +2110,46 @@ static int ideapad_kbd_bl_init(struct ideapad_private *priv)
- 	if (err)
- 		return err;
- 
-+	if (priv->features.kbd_bl_wmi_osd)
-+		led_sysfs_disable(&priv->kbd_bl.led);
-+
- 	priv->kbd_bl.initialized = 1;
- 
+@@ -2107,6 +2114,25 @@ static int ideapad_kbd_bl_init(struct ideapad_private *priv)
  	return 0;
  }
  
@@ -79,19 +61,6 @@ index 830359d99a..c0740e36fe 100644
 +				      unsigned int hw_brightness)
 +{
 +	int brightness;
-+
-+	if (!priv->features.kbd_bl) {
-+		priv->features.kbd_bl = true;
-+		priv->features.kbd_bl_wmi_osd = true;
-+		priv->kbd_bl.type = KBD_BL_TRISTATE_AUTO;
-+		priv->kbd_bl.last_hw_brightness = hw_brightness;
-+		if (ideapad_kbd_bl_init(priv))
-+			return;
-+		brightness = ideapad_kbd_bl_brightness_parse(priv, hw_brightness);
-+		if (brightness >= 0)
-+			led_classdev_notify_brightness_hw_changed(&priv->kbd_bl.led, brightness);
-+		return;
-+	}
 +
 +	if (unlikely(priv->kbd_bl.initialized <= 0))
 +		return;
@@ -110,7 +79,24 @@ index 830359d99a..c0740e36fe 100644
  static void ideapad_kbd_bl_exit(struct ideapad_private *priv)
  {
  	if (priv->kbd_bl.initialized <= 0)
-@@ -2813,6 +2856,12 @@ static void ideapad_wmi_notify(struct wmi_device *wdev, union acpi_object *data)
+@@ -2739,6 +2765,16 @@ static int ideapad_check_features(struct ideapad_private *priv)
+ 		}
+ 	}
+ 
++#if IS_ENABLED(CONFIG_ACPI_WMI)
++	if (!priv->features.kbd_bl && !priv->features.has_vpc_ec &&
++	    wmi_has_guid("8FC0DE0C-B4E4-43FD-B0F3-8871711C1294")) {
++		priv->features.kbd_bl = true;
++		priv->features.kbd_bl_wmi_osd = true;
++		priv->kbd_bl.type = KBD_BL_TRISTATE_AUTO;
++		priv->kbd_bl.last_hw_brightness = KBD_BL_AUTO_MODE_HW_BRIGHTNESS;
++	}
++#endif
++
+ 	return 0;
+ }
+ 
+@@ -2813,6 +2849,12 @@ static void ideapad_wmi_notify(struct wmi_device *wdev, union acpi_object *data)
  		if (data->integer.value == 0x02 || data->integer.value == 0x03)
  			ideapad_fn_lock_led_notify(priv, data->integer.value == 0x02);
  

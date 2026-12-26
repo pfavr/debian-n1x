@@ -1,4 +1,4 @@
-From abc905f6d28eeb25af32a37d4c3153d63d752413 Mon Sep 17 00:00:00 2001
+From a6837f30308b9ea8b9b8357779996bc77bcdedee Mon Sep 17 00:00:00 2001
 From: Peter Favrholdt <linux@how.dk>
 Date: Fri, 25 Dec 2026 20:31:31 +0100
 Subject: [PATCH 6/7] platform/lenovo: wmi-other: Expose read-only fan RPM

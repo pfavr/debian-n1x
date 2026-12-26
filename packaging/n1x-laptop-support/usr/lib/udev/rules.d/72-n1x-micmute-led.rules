@@ -1,0 +1,4 @@
+# Attach CS42L43 internal DMIC decimator switches on mt8901-soundwire to snd-ctl-led
+# so PipeWire microphone mute (Fn+F4) drives platform::micmute (F4 LED) on every boot.
+ACTION=="add|change", SUBSYSTEM=="sound", KERNEL=="controlC[0-9]*", ATTRS{id}=="mt8901soundwire", \
+  RUN+="/bin/sh -c 'modprobe snd_ctl_led 2>/dev/null || true; for c in \"cs42l43 Decimator 3 Switch\" \"cs42l43 Decimator 4 Switch\"; do printf \"name=\x27%%s\x27\" \"$c\" > /sys/class/sound/ctl-led/mic/card%n/attach 2>/dev/null || true; done'"
