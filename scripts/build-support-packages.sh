@@ -3,9 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${OUT:-$ROOT/out}"
-SUP_PKGVER="${SUP_PKGVER:-1.1.0-6}"
+SUP_PKGVER="${SUP_PKGVER:-1.1.0-7}"
 KREL="${KREL:-7.4.0-7.5pre-n1x-debian}"
-META_PKGVER="${META_PKGVER:-7.5~pre1-n1x-8}"
+META_PKGVER="${META_PKGVER:-7.5~pre1-n1x-9}"
 MAINTAINER="${MAINTAINER:-Peter Favrholdt <linux@how.dk>}"
 
 mkdir -p "$OUT"
@@ -20,8 +20,33 @@ trap 'rm -rf "$STAGE_SUP" "$STAGE_MIMG" "$STAGE_MHDR"' EXIT
 echo "==> [1/2] Building n1x-laptop-support_${SUP_PKGVER}_arm64.deb..."
 SUP_SRC="$ROOT/packaging/n1x-laptop-support"
 
-mkdir -p "$STAGE_SUP/DEBIAN"
+mkdir -p "$STAGE_SUP/DEBIAN" "$STAGE_SUP/usr/share/doc/n1x-laptop-support"
 cp -a "$SUP_SRC"/* "$STAGE_SUP/"
+cat > "$STAGE_SUP/usr/share/doc/n1x-laptop-support/copyright" <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: n1x-laptop-support
+Source: https://github.com/pfavr/debian-n1x
+
+Files: *
+Copyright: 2026 Peter Favrholdt <linux@how.dk>
+License: GPL-2.0-only
+ Distributed under the terms of the GNU General Public License version 2.
+ On Debian systems, see /usr/share/common-licenses/GPL-2.
+
+Files: usr/lib/n1x-laptop-support/libn1x-kde-conservation.so
+Copyright: 2026 Peter Favrholdt <linux@how.dk>
+License: MIT
+ Licensed under the Expat/MIT license (SPDX-License-Identifier: MIT); see
+ packaging/n1x-kde-conservation/n1x_kde_conservation.c in the source repository.
+
+Files: usr/share/alsa/ucm2/*
+Copyright: 2026 NVIDIA CORPORATION & AFFILIATES
+           2026 Peter Favrholdt <linux@how.dk>
+License: BSD-3-Clause
+ Licensed under BSD-3-Clause (SPDX-License-Identifier: BSD-3-Clause); each
+ installed UCM2 configuration file carries its full copyright and SPDX header.
+EOF
+chmod 0644 "$STAGE_SUP/usr/share/doc/n1x-laptop-support/copyright"
 mkdir -p "$STAGE_SUP/usr/lib/n1x-laptop-support"
 nice -n 10 gcc -O2 -Wall -Wextra -fPIC -shared \
     "$ROOT/packaging/n1x-kde-conservation/n1x_kde_conservation.c" \
@@ -167,6 +192,16 @@ mkdir -p "$STAGE_MIMG/DEBIAN" "$STAGE_MIMG/usr/share/doc/linux-image-n1x-debian"
 cat > "$STAGE_MIMG/usr/share/doc/linux-image-n1x-debian/README" <<EOF
 Meta-package tracking the latest stable NVIDIA N1X Debian Sid kernel (${KREL}).
 EOF
+cat > "$STAGE_MIMG/usr/share/doc/linux-image-n1x-debian/copyright" <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: linux-image-n1x-debian
+Source: https://github.com/pfavr/debian-n1x
+
+Files: *
+Copyright: 2026 Peter Favrholdt <linux@how.dk>
+License: GPL-2.0-only
+ On Debian systems, see /usr/share/common-licenses/GPL-2.
+EOF
 cat > "$STAGE_MIMG/DEBIAN/control" <<EOF
 Package: linux-image-n1x-debian
 Version: ${META_PKGVER}
@@ -189,6 +224,16 @@ dpkg-deb --root-owner-group -Zxz -b "$STAGE_MIMG" "$MIMG_DEB"
 mkdir -p "$STAGE_MHDR/DEBIAN" "$STAGE_MHDR/usr/share/doc/linux-headers-n1x-debian"
 cat > "$STAGE_MHDR/usr/share/doc/linux-headers-n1x-debian/README" <<EOF
 Meta-package tracking the latest stable NVIDIA N1X Debian Sid kernel headers (${KREL}).
+EOF
+cat > "$STAGE_MHDR/usr/share/doc/linux-headers-n1x-debian/copyright" <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: linux-headers-n1x-debian
+Source: https://github.com/pfavr/debian-n1x
+
+Files: *
+Copyright: 2026 Peter Favrholdt <linux@how.dk>
+License: GPL-2.0-only
+ On Debian systems, see /usr/share/common-licenses/GPL-2.
 EOF
 cat > "$STAGE_MHDR/DEBIAN/control" <<EOF
 Package: linux-headers-n1x-debian

@@ -51,9 +51,10 @@ reach mainline Linux:
 |---|---|
 | `0001-ACPI-OSI-add-Lenovo-Yoga-Pro-9-83SR.patch` | Builds on `01-n1x-soc-base/1106-ACPI-OSI-hide-Windows-2022-...`; fold with N1X `_OSI` submission if still needed upstream. |
 | `0002-iommu-arm-smmu-v3-restore-hardware-state-after-hibernation.patch` | Superseded upstream by Pranjal Shrivastava's active `iommu/arm-smmu-v3: Implement Runtime/System Sleep ops` series (`CMDQ_PROD_STOP_FLAG` + MSI restore). |
-| `0003-usb-xhci-mtk-v2-ensure-dev-ip-pdn-before-ip-sleep.patch` | Fix on top of out-of-tree `1092-usb-xhci-mtk-v2-add-ACPI-power-management-support.patch`. |
-| `0004-hwmon-spbm-NVIDIA-GB10-N1x-power-and-thermal-driver.patch` | Tracks community `spark_hwmon` (`NVDA8800`/`NVDA8810`) + `PL1`/`PL2` sysfs cap support until an official NVIDIA N1X power/hwmon driver lands. |
+| `0003-usb-xhci-mtk-v2-ensure-dev-ip-pdn-before-ip-sleep.patch` (+ `linux-7.5` `CMD_CRS` save-state unlatch fix) | Hibernation fixes on top of out-of-tree `1092-usb-xhci-mtk-v2-add-ACPI-power-management-support.patch`. |
+| `0004-hwmon-spbm-NVIDIA-GB10-N1x-power-and-thermal-driver.patch` | Tracks Antheas Kapenekakis's `spark_hwmon` (`NVDA8800`/`NVDA8810`, with Jim Martin's Linux 7.3+ `platform_driver` & bounds updates) + N1X `PL1`/`PL2` sysfs cap support until an official NVIDIA N1X power/hwmon driver lands. |
 | `0005-platform-arm64-add-lenovo-arm64-vpc-driver.patch` | Used on Linux `7.3.x` (where `CONFIG_ACPI_WMI` still depends on `X86`); replaced on `7.5+` by `03-upstream-staged/linux-7.5/` + mainline `lenovo-wmi-*`. |
+| `linux-7.5` hibernation fixes (`arm64: hibernate` PoC flush, `irqchip/gic-v3-its` LPI `memblock` reservation & ITS cache refresh, `soc: mediatek: power_wrap` SSPM SCMI reprobe) | Keep `power_wrap` with out-of-tree `NVDA6210`; evaluate `arm64: hibernate` and `irqchip/gic-v3-its` against mainline ARM64 hibernation once N1X SoC base is upstream. |
 
 ---
 

@@ -1,10 +1,12 @@
-From: Peter Favrholdt <linux@how.dk>
+From: Antheas Kapenekakis <antheas@cs.aau.dk>
 Subject: [PATCH] hwmon: spbm: Add NVIDIA GB10 / N1x SPBM power and thermal hwmon driver
 
-Local integration of spark_hwmon with NVDA8800/NVDA8810 ACPI platform
-binding, decikelvin (0.1 K) temperature conversion on NVDA8810, fallback
-register map, and optional writable_limits=1 PL1/PL2 control without
-/dev/mem.
+Based on spark_hwmon (https://github.com/antheas/spark_hwmon) by
+Antheas Kapenekakis <antheas@cs.aau.dk>, with Linux 7.3+ platform_driver
+binding and _DSM bounds validation by Jim Martin <jimmartin@gmail.com>,
+and N1x laptop integration (NVDA8810 ACPI binding, decikelvin 0.1 K
+temperature conversion, fallback register map, and optional
+writable_limits=1 PL1/PL2 control) by Peter Favrholdt <linux@how.dk>.
 
 Signed-off-by: Peter Favrholdt <linux@how.dk>
 ---
@@ -43,10 +45,14 @@ diff --git a/drivers/hwmon/spbm.c b/drivers/hwmon/spbm.c
 new file mode 100644
 --- a/drivers/hwmon/spbm.c
 +++ b/drivers/hwmon/spbm.c
-@@ -0,0 +1,860 @@
-+// SPDX-License-Identifier: GPL-2.0
+@@ -0,0 +1,864 @@
++// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * NVIDIA DGX Spark (GB10) SPBM Power Telemetry hwmon driver
++ * NVIDIA DGX Spark (GB10) / N1X SPBM Power Telemetry hwmon driver
++ *
++ * Copyright (C) 2026 Antheas Kapenekakis <antheas@cs.aau.dk>
++ * Copyright (C) 2026 Jim Martin <jimmartin@gmail.com>
++ * Copyright (C) 2026 Peter Favrholdt <linux@how.dk>
 + *
 + * Exposes the System Power Budget Manager (SPBM) shared memory as
 + * standard Linux hwmon sensors. The MTEL (NVDA8800) ACPI device

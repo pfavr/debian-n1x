@@ -72,6 +72,28 @@ done
 
 /sbin/depmod -b "$STAGE" -F "$KSRC/System.map" "$KREL"
 
+DOCDIR="$STAGE/usr/share/doc/linux-image-${KREL}"
+mkdir -p "$DOCDIR"
+cat >> "$DOCDIR/copyright" <<EOF
+
+------------------------------------------------------------------------------
+N1X Kernel Patch Series & Bundled NVIDIA Open GPU Kernel Modules (${NVVER})
+------------------------------------------------------------------------------
+N1X patch stack and packaging scripts:
+  https://github.com/pfavr/debian-n1x (GPL-2.0-only; see /usr/share/common-licenses/GPL-2)
+
+Bundled extramodules (lib/modules/${KREL}/extramodules/nvidia*.ko.zst):
+  Built from NVIDIA/open-gpu-kernel-modules ${NVVER}
+  (https://github.com/NVIDIA/open-gpu-kernel-modules, tag ${NVVER})
+  with patches from https://github.com/pfavr/debian-n1x/tree/main/patches/nvidia-${NVVER}
+  Dual-licensed under MIT OR GPL-2.0:
+
+EOF
+if [[ -f "$NVSRC/COPYING" ]]; then
+  cat "$NVSRC/COPYING" >> "$DOCDIR/copyright"
+fi
+chmod 0644 "$DOCDIR/copyright"
+
 cat > "$STAGE/DEBIAN/preinst" <<EOF
 #!/bin/sh
 set -e

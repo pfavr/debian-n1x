@@ -9,7 +9,7 @@ KSRC="${KSRC:-$ROOT/build/linux-7.5}"
 NVSRC="${NVSRC:-$ROOT/build/nv-7.5/NVIDIA-kernel-module-source-${NVVER}}"
 OUT="${OUT:-$ROOT/out}"
 JOBS="${JOBS:-$(nproc)}"
-KDEB_PKGVERSION="${KDEB_PKGVERSION:-7.5~pre1-n1x-8}"
+KDEB_PKGVERSION="${KDEB_PKGVERSION:-7.5~pre1-n1x-9}"
 BUILD_DBG="${BUILD_DBG:-0}"
 MAINTAINER="${MAINTAINER:-Peter Favrholdt <linux@how.dk>}"
 
@@ -107,6 +107,29 @@ for ko in "$OUT/nvidia-modules-$KREL"/*.ko; do
 done
 
 /sbin/depmod -b "$STAGE" -F "$KSRC/System.map" "$KREL"
+
+DOCDIR="$STAGE/usr/share/doc/linux-image-${KREL}"
+mkdir -p "$DOCDIR"
+cat >> "$DOCDIR/copyright" <<EOF
+
+------------------------------------------------------------------------------
+N1X Kernel Patch Series & Bundled NVIDIA Open GPU Kernel Modules (${NVVER})
+------------------------------------------------------------------------------
+N1X patch stack and packaging scripts:
+  https://github.com/pfavr/debian-n1x
+  Linux base commit: ${KBASE_COMMIT} (GPL-2.0-only; see /usr/share/common-licenses/GPL-2)
+
+Bundled extramodules (lib/modules/${KREL}/extramodules/nvidia*.ko.zst):
+  Built from NVIDIA/open-gpu-kernel-modules ${NVVER}
+  (https://github.com/NVIDIA/open-gpu-kernel-modules, tag ${NVVER})
+  with patches from https://github.com/pfavr/debian-n1x/tree/main/patches/nvidia-${NVVER}
+  Dual-licensed under MIT OR GPL-2.0:
+
+EOF
+if [[ -f "$NVSRC/COPYING" ]]; then
+  cat "$NVSRC/COPYING" >> "$DOCDIR/copyright"
+fi
+chmod 0644 "$DOCDIR/copyright"
 
 cat > "$STAGE/DEBIAN/preinst" <<EOF
 #!/bin/sh
