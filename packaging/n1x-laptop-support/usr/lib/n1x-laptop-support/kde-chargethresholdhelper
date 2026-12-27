@@ -1,0 +1,8 @@
+#!/bin/sh
+export LANG=C.UTF-8
+if [ -e /sys/bus/platform/drivers/ideapad_acpi/IDEA4003:00/conservation_mode ] && \
+   [ ! -e /sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode ] && \
+   [ -r /usr/lib/n1x-laptop-support/libn1x-kde-conservation.so ]; then
+    export LD_PRELOAD="/usr/lib/n1x-laptop-support/libn1x-kde-conservation.so${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+exec /usr/lib/kf6/kauth/libexec/chargethresholdhelper "$@"

@@ -3,9 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${OUT:-$ROOT/out}"
-SUP_PKGVER="${SUP_PKGVER:-1.1.0-4}"
+SUP_PKGVER="${SUP_PKGVER:-1.1.0-6}"
 KREL="${KREL:-7.4.0-7.5pre-n1x-debian}"
-META_PKGVER="${META_PKGVER:-7.5~pre1-n1x-7}"
+META_PKGVER="${META_PKGVER:-7.5~pre1-n1x-8}"
 MAINTAINER="${MAINTAINER:-Peter Favrholdt <linux@how.dk>}"
 
 mkdir -p "$OUT"
@@ -22,17 +22,26 @@ SUP_SRC="$ROOT/packaging/n1x-laptop-support"
 
 mkdir -p "$STAGE_SUP/DEBIAN"
 cp -a "$SUP_SRC"/* "$STAGE_SUP/"
+mkdir -p "$STAGE_SUP/usr/lib/n1x-laptop-support"
+nice -n 10 gcc -O2 -Wall -Wextra -fPIC -shared \
+    "$ROOT/packaging/n1x-kde-conservation/n1x_kde_conservation.c" \
+    -o "$STAGE_SUP/usr/lib/n1x-laptop-support/libn1x-kde-conservation.so" \
+    -ldl
 find "$STAGE_SUP" -type d -exec chmod 0755 {} +
 
 chmod 0755 "$STAGE_SUP/usr/bin/n1x-spbm-power" \
            "$STAGE_SUP/usr/sbin/n1x-extract-speaker-firmware" \
+           "$STAGE_SUP/usr/lib/n1x-laptop-support/kde-chargethresholdhelper" \
+           "$STAGE_SUP/usr/lib/systemd/system-sleep/zz-n1x-kscreenlocker" \
            "$STAGE_SUP/usr/share/initramfs-tools/hooks/n1x-hardware" \
            "$STAGE_SUP/usr/share/initramfs-tools/scripts/init-top/n1x-boot-brightness"
 chmod 0644 "$STAGE_SUP/etc/default/n1x-spbm-power" \
            "$STAGE_SUP/etc/modprobe.d/"*.conf \
            "$STAGE_SUP/etc/modules-load.d/"*.conf \
+           "$STAGE_SUP/usr/lib/n1x-laptop-support/libn1x-kde-conservation.so" \
            "$STAGE_SUP/usr/lib/udev/rules.d/"*.rules \
            "$STAGE_SUP/usr/lib/systemd/system/"*.service \
+           "$STAGE_SUP/usr/share/dbus-1/system-services/"*.service \
            "$STAGE_SUP/usr/share/alsa/ucm2/MediaTek/mt8901-soundwir/"*.conf \
            "$STAGE_SUP/usr/share/wireplumber/wireplumber.conf.d/"*.conf
 
@@ -43,6 +52,19 @@ cat > "$STAGE_SUP/DEBIAN/conffiles" <<'EOF'
 /etc/modules-load.d/n1x-audio-led.conf
 /etc/modules-load.d/spbm.conf
 EOF
+
+cat > "$STAGE_SUP/DEBIAN/preinst" <<'EOF'
+#!/bin/sh
+set -e
+
+if [ "$1" = "install" ] || [ "$1" = "upgrade" ]; then
+    dpkg-divert --package n1x-laptop-support --add --rename \
+        --divert /usr/share/dbus-1/system-services/org.kde.powerdevil.chargethresholdhelper.service.distrib \
+        /usr/share/dbus-1/system-services/org.kde.powerdevil.chargethresholdhelper.service
+fi
+exit 0
+EOF
+chmod 0755 "$STAGE_SUP/DEBIAN/preinst"
 
 cat > "$STAGE_SUP/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
@@ -87,6 +109,11 @@ cat > "$STAGE_SUP/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
 
+if [ "$1" = "remove" ] || [ "$1" = "abort-install" ] || [ "$1" = "disappear" ]; then
+    dpkg-divert --package n1x-laptop-support --remove --rename \
+        --divert /usr/share/dbus-1/system-services/org.kde.powerdevil.chargethresholdhelper.service.distrib \
+        /usr/share/dbus-1/system-services/org.kde.powerdevil.chargethresholdhelper.service
+fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
@@ -116,13 +143,16 @@ Description: Debian platform integration for NVIDIA N1X laptops (Lenovo Yoga Pro
   - CPPC frequency range & autonomous selection restore (71-n1x-cppc.rules)
   - Secure Boot-compatible SPBM PL1/PL2 power management via hwmon sysfs
     (n1x-spbm-power + systemd unit + AC/battery udev trigger)
-  - Early-boot initramfs modules (I2C-HID keyboard + NVIDIA KMS) and OLED
-    initial backlight helper
+  - Early-boot initramfs I2C-HID keyboard modules and OLED initial
+    backlight helper
   - MT8901 SoundWire ALSA UCM2 topologies (CS42L43 + CS35L56) with hardware
     mic-mute LED integration (snd-ctl-led + platform::micmute), WirePlumber
     device naming, and Lenovo 17aa:3805 CS35L56 stereo DSP/EQ extractor
     (n1x-extract-speaker-firmware)
   - Optional Lenovo Arm64 VPC 80% battery conservation service (IDEA4003)
+    and KDE PowerDevil IDEA4003 conservation_mode integration
+  - Post-hibernate KDE Wayland lockscreen and Plasma shell EGL recovery hook
+    (zz-n1x-kscreenlocker)
 EOF
 
 (cd "$STAGE_SUP" && find . -type f ! -path './DEBIAN/*' -printf '%P\0' | sort -z | xargs -0 md5sum) > "$STAGE_SUP/DEBIAN/md5sums"

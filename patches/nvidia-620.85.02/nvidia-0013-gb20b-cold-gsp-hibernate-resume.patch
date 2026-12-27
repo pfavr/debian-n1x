@@ -1,0 +1,1940 @@
+From: Peter Favrholdt <linux@how.dk>
+Subject: [PATCH] nvidia: cold-boot and re-sync GSP-RM across hibernate on Zero-FB preinitialized-WPR GPUs
+
+Zero-FB Blackwell SoCs with a firmware-preinitialized WPR2 carveout and no
+SC7 support (GB20B on NVIDIA N1X) do not implement GSP-FMC SR_SUSPEND /
+SR_RESUME across full power loss, while system DRAM (including unified GPU
+allocations) is preserved across hibernation by the Linux snapshot image.
+
+On hibernate entry, tear down internal MemoryManager and KernelWatchdog
+channels and unload GSP-RM cleanly via KGSP_UNLOAD_MODE_SR_WITH_WPR_IN_SYSMEM.
+On hibernate resume, cold-boot GSP-RM into the firmware-locked WPR2 carveout,
+re-synchronize active CPU-RM client/device/subdevice/memory/VASpace/display/
+event state to GSP-RM, notify pre-hibernate user channels of robust channel
+reset, and ensure non-cached arm64 page allocations clean/invalidate linear-map
+cache lines to PoC.
+
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -4998,6 +4998,8 @@
+ 
+     LOCK_NV_LINUX_DEVICES();
+ 
++    NvBool any_suspended = NV_FALSE;
++
+     for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
+     {
+         nv_state_t *nv = NV_STATE_PTR(nvl);
+@@ -5007,12 +5009,19 @@
+             status = nvidia_resume(nvl->dev, pm_action);
+             WARN_ON(status != NV_OK);
+         }
++        if ((nv->flags & NV_FLAG_SUSPENDED) != 0)
++        {
++            any_suspended = NV_TRUE;
++        }
+     }
+ 
+     UNLOCK_NV_LINUX_DEVICES();
+ 
+-    status = nv_uvm_resume();
+-    WARN_ON(status != NV_OK);
++    if (!any_suspended)
++    {
++        status = nv_uvm_resume();
++        WARN_ON(status != NV_OK);
++    }
+ 
+     LOCK_NV_LINUX_DEVICES();
+ 
+@@ -5020,7 +5029,8 @@
+     {
+         nv_state_t *nv = NV_STATE_PTR(nvl);
+ 
+-        if (nv_dev_needs_vidmem_preservation(nv))
++        if (nv_dev_needs_vidmem_preservation(nv) &&
++            ((nv->flags & NV_FLAG_SUSPENDED) == 0))
+         {
+             status = nv_restore_user_channels(nv);
+             WARN_ON(status != NV_OK);
+@@ -5030,6 +5040,21 @@
+     UNLOCK_NV_LINUX_DEVICES();
+ 
+ resume_modeset:
++    LOCK_NV_LINUX_DEVICES();
++    for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
++    {
++        nv_state_t *nv = NV_STATE_PTR(nvl);
++        if ((nv->flags & NV_FLAG_SUSPENDED) != 0)
++        {
++            UNLOCK_NV_LINUX_DEVICES();
++            nv_printf(NV_DBG_ERRORS,
++                "NVRM: skipping modeset resume because GPU 0x%x is still suspended\n",
++                nv->gpu_id);
++            return NV_ERR_GENERIC;
++        }
++    }
++    UNLOCK_NV_LINUX_DEVICES();
++
+     nvidia_modeset_resume(0);
+ 
+     return NV_OK;
+@@ -5138,7 +5163,10 @@
+                 nvidia_resume(nvl->dev, NV_PM_ACTION_RESUME);
+             }
+ 
+-            nv_restore_user_channels(nv);
++            if (nv_dev_needs_vidmem_preservation(nv))
++            {
++                nv_restore_user_channels(nv);
++            }
+         }
+ 
+         UNLOCK_NV_LINUX_DEVICES();
+--- a/kernel-open/nvidia/nv-vm.c
++++ b/kernel-open/nvidia/nv-vm.c
+@@ -55,6 +55,29 @@
+     {
+         set_pages_uc(page, num_pages);
+     }
++#elif defined(NVCPU_AARCH64)
++    if (!bCached)
++    {
++        struct page *page = NV_GET_PAGE_STRUCT(page_ptr->phys_addr);
++        unsigned long start = (unsigned long)page_address(page);
++        unsigned long end = start + ((unsigned long)num_pages * PAGE_SIZE);
++        unsigned long ctr, line_size, addr;
++
++        /*
++         * arm64 leaves the kernel linear map as MT_NORMAL cached while
++         * nv_vmap()/mmap() aliases non-cached pages with pgprot_noncached /
++         * pgprot_writecombine. Flush and invalidate __GFP_ZERO / clear_page
++         * dirty lines from CPU caches to PoC before non-cached or NoSnoop
++         * GSP/GPU DMA accesses begin.
++         */
++        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
++        line_size = 4UL << ((ctr >> 16) & 0xf);
++        for (addr = start & ~(line_size - 1); addr < end; addr += line_size)
++        {
++            asm volatile("dc civac, %0" :: "r"(addr) : "memory");
++        }
++        asm volatile("dsb sy" ::: "memory");
++    }
+ #endif
+ }
+ 
+--- a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
++++ b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+@@ -2372,18 +2372,18 @@
+ 
+                 if (nvp->pm_state.InHibernate)
+                 {
+-                    gpuResumeFromHibernate(pGpu);
++                    rmStatus = gpuResumeFromHibernate(pGpu);
+                     nvp->pm_state.InHibernate = NV_FALSE;
+                 }
+                 else
+                 {
+-                    gpuResumeFromStandby(pGpu);
++                    rmStatus = gpuResumeFromStandby(pGpu);
+                 }
+                 intrSetIntrEn(pIntr, nvp->pm_state.IntrEn);
+                 gpumgrSetBcEnabledStatus(pGpu, bcState);
+                 NvU32 ac_plugged = 0;
+ 
+-                if (IsMobile(pGpu))
++                if ((rmStatus == NV_OK) && IsMobile(pGpu))
+                 {
+                     if (nv_acpi_get_powersource(&ac_plugged) == NV_OK)
+                     {
+--- a/src/nvidia/inc/kernel/gpu/gsp/kernel_gsp.h
++++ b/src/nvidia/inc/kernel/gpu/gsp/kernel_gsp.h
+@@ -1,3 +1,5 @@
+ 
+ #include "g_kernel_gsp_nvoc.h"
+ 
++NV_STATUS kgspColdBootResumeFromHibernate(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
++
+--- a/src/nvidia/inc/kernel/gpu/gsp/message_queue.h
++++ b/src/nvidia/inc/kernel/gpu/gsp/message_queue.h
+@@ -36,6 +36,7 @@
+ 
+ // CPU-side calls
+ NV_STATUS GspMsgQueuesInit(OBJGPU *pGpu, MESSAGE_QUEUE_COLLECTION **ppMQCollection);
++NV_STATUS GspMsgQueuesReinit(OBJGPU *pGpu, MESSAGE_QUEUE_COLLECTION *pMQCollection);
+ void      GspMsgQueuesCleanup(MESSAGE_QUEUE_COLLECTION **ppMQCollection);
+ NV_STATUS GspStatusQueueInit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO **ppMQI);
+ NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu, NvU32 nvdmType, NvU32 size);
+--- a/src/nvidia/src/kernel/gpu/disp/kern_disp.c
++++ b/src/nvidia/src/kernel/gpu/disp/kern_disp.c
+@@ -831,6 +831,8 @@
+     NV2080_CTRL_INTERNAL_DISPLAY_SET_IMP_INIT_INFO_PARAMS params;
+     NV_STATUS nvStatus;
+ 
++    portMemSet(&params, 0, sizeof(params));
++
+     //
+     // osTegraSocGetImpImportData was originally called to collect memory and
+     // clock data for IMP from BPMP and kernel drivers.  Now, since this
+--- a/src/nvidia/src/kernel/gpu/fifo/kernel_channel.c
++++ b/src/nvidia/src/kernel/gpu/fifo/kernel_channel.c
+@@ -1284,7 +1284,8 @@
+     pKernelChannel->pEccErrContextMemDesc = NULL;
+ 
+     // GSP and vGPU support
+-    if ((IS_GSP_CLIENT(pGpu) || IS_VIRTUAL(pGpu)))
++    if ((IS_VIRTUAL(pGpu) ||
++        (IS_GSP_CLIENT(pGpu) && staticCast(pKernelChannel, RmResource)->bRpcFree)))
+     {
+         //
+         // GSP:
+@@ -1301,6 +1302,7 @@
+                        RES_GET_PARENT_HANDLE(pKernelChannel),
+                        RES_GET_HANDLE(pKernelChannel),
+                        status);
++        staticCast(pKernelChannel, RmResource)->bRpcFree = NV_FALSE;
+     }
+ 
+     {
+@@ -2838,6 +2840,7 @@
+                             &pKernelChannel->ChID,
+                             status);
+     NV_ASSERT_OK_OR_GOTO(status, status, cleanup);
++    staticCast(pKernelChannel, RmResource)->bRpcFree = NV_TRUE;
+ 
+     NV_PRINTF(LEVEL_INFO,
+         "Alloc Channel chid %d, hClient:0x%x, hParent:0x%x, hObject:0x%x, hClass:0x%x\n",
+--- a/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
++++ b/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
+@@ -79,9 +79,17 @@
+ {
+     NV_STATUS status = NV_OK;
+ 
++    NvBool bColdGspHibernateResume =
++        IS_GSP_CLIENT(pGpu) &&
++        pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_RESUME_CODEPATH) &&
++        !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_STANDBY) &&
++        !IS_GPU_GC6_STATE_EXITING(pGpu) &&
++        pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION) &&
++        !pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED);
++
+     if (
+         (IS_VIRTUAL_WITH_FULL_SRIOV(pGpu) && (flags & GPU_STATE_FLAGS_PRESERVING)) ||
+-        (IS_GSP_CLIENT(pGpu) && (flags & GPU_STATE_FLAGS_PM_TRANSITION)))
++        (IS_GSP_CLIENT(pGpu) && (flags & GPU_STATE_FLAGS_PM_TRANSITION) && !bColdGspHibernateResume))
+     {
+         NV2080_CTRL_CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING_PARAMS  fifoToggleActiveChannelSchedulingParam;
+         fifoToggleActiveChannelSchedulingParam.bDisableActiveChannels = NV_FALSE;
+--- a/src/nvidia/src/kernel/gpu/gpu_suspend.c
++++ b/src/nvidia/src/kernel/gpu/gpu_suspend.c
+@@ -29,6 +29,8 @@
+ *
+ ******************************************************************************/
+ 
++#define NVOC_KERN_GMMU_H_PRIVATE_ACCESS_ALLOWED
++
+ #include "platform/platform.h"
+ #include "platform/chipset/chipset.h"
+ #include "gpu/bif/kernel_bif.h"
+@@ -41,6 +43,44 @@
+ #include "vgpu/rpc.h"
+ #include "gpu/mem_sys/kern_mem_sys.h"
+ #include "gpu/timer/objtmr.h"
++#include "resserv/resserv.h"
++#include "resserv/rs_server.h"
++#include "resserv/rs_client.h"
++#include "resserv/rs_resource.h"
++#include "rmapi/rmapi.h"
++#include "rmapi/rs_utils.h"
++#include "rmapi/client.h"
++#include "rmapi/event_api.h"
++#include "rmapi/resource_fwd_decls.h"
++#include "gpu_mgr/gpu_mgr.h"
++#include "gpu_mgr/gpu_group.h"
++#include "gpu/device/device.h"
++#include "gpu/subdevice/subdevice.h"
++#include "mem_mgr/mem.h"
++#include "mem_mgr/vaspace.h"
++#include "mem_mgr/gpu_vaspace.h"
++#include "gpu/mem_mgr/vaspace_api.h"
++#include "gpu/bus/kern_bus.h"
++#include "gpu/disp/kern_disp.h"
++#include "gpu/disp/inst_mem/disp_inst_mem.h"
++#include "gpu/mmu/kern_gmmu.h"
++#include "gpu/uvm/uvm.h"
++#include "gpu/uvm/access_cntr_buffer.h"
++#include "kernel/gpu/fifo/kernel_fifo.h"
++#include "kernel/gpu/fifo/kernel_channel.h"
++#include "kernel/gpu/fifo/kernel_channel_group_api.h"
++#include "kernel/gpu/fifo/uvm_channel_retainer.h"
++#include "kernel/gpu/rc/kernel_rc.h"
++#include "kernel/gpu/gr/kernel_watchdog.h"
++#include "gpu/gr/kernel_sm_debugger_session.h"
++#include "virtualization/kernel_hostvgpudeviceapi.h"
++#include "gpu/gsp/gsp_static_config.h"
++#include "class/cl0005.h"
++#include "class/cl0080.h"
++#include "class/cl2080.h"
++#include "class/cl90f1.h"
++#include "ctrl/ctrl2080/ctrl2080event.h"
++#include "ctrl/ctrl2080/ctrl2080internal.h"
+ 
+ //
+ // Helper functions
+@@ -64,6 +104,1012 @@
+ static void _gpuGspUnloadRmFailureStore(
+     OBJGPU *pGpu, NV_STATUS status);
+ 
++static NvU32 s_coldHibWatchdogFlags[NV_MAX_DEVICES];
++
++static NvBool
++_gpuUseColdGspHibernate(OBJGPU *pGpu)
++{
++    return IS_GSP_CLIENT(pGpu) &&
++           pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION) &&
++           !pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED);
++}
++
++static NvBool
++_gpuRefIsChannelOrChild(RsResourceRef *pRef)
++{
++    RsResourceRef *pAnc = NULL;
++
++    if (pRef == NULL)
++        return NV_FALSE;
++
++    if ((pRef->internalClassId == classId(KernelChannel)) ||
++        (pRef->internalClassId == classId(KernelChannelGroupApi)))
++    {
++        return NV_TRUE;
++    }
++
++    if ((refFindAncestorOfType(pRef, classId(KernelChannel), &pAnc) == NV_OK) &&
++        (pAnc != NULL))
++    {
++        return NV_TRUE;
++    }
++
++    pAnc = NULL;
++    if ((refFindAncestorOfType(pRef, classId(KernelChannelGroupApi), &pAnc) == NV_OK) &&
++        (pAnc != NULL))
++    {
++        return NV_TRUE;
++    }
++
++    return NV_FALSE;
++}
++
++static OBJGPU *
++_gpuGetGpuFromResourceRef(RsResourceRef *pRef)
++{
++    RsResourceRef *pDevRef = NULL;
++    GpuResource   *pGpuRes = NULL;
++
++    if ((pRef == NULL) || (pRef->pResource == NULL))
++        return NULL;
++
++    pGpuRes = dynamicCast(pRef->pResource, GpuResource);
++    if (pGpuRes != NULL)
++        return GPU_RES_GET_GPU(pGpuRes);
++
++    if ((refFindAncestorOfType(pRef, classId(Device), &pDevRef) == NV_OK) &&
++        (pDevRef != NULL) && (pDevRef->pResource != NULL))
++    {
++        Device *pDev = dynamicCast(pDevRef->pResource, Device);
++        if (pDev != NULL)
++            return GPU_RES_GET_GPU(pDev);
++    }
++
++    return NULL;
++}
++
++static void
++_gpuNotifyUserChannelsOnColdHibernate(OBJGPU *pGpu)
++{
++    KernelFifo       *pKernelFifo    = GPU_GET_KERNEL_FIFO(pGpu);
++    KernelRc         *pKernelRc      = GPU_GET_KERNEL_RC(pGpu);
++    CHANNEL_ITERATOR  chanIt;
++    KernelChannel    *pKernelChannel = NULL;
++    NvU32             notified       = 0;
++
++    if ((pKernelFifo == NULL) || (pKernelRc == NULL))
++        return;
++
++    kfifoGetChannelIterator(pGpu, pKernelFifo, &chanIt, INVALID_RUNLIST_ID);
++    while (kfifoGetNextKernelChannel(pGpu, pKernelFifo, &chanIt, &pKernelChannel) == NV_OK)
++    {
++        if ((pKernelChannel == NULL) || kchannelCheckIsKernel(pKernelChannel))
++            continue;
++
++        (void)krcErrorSetNotifier(pGpu, pKernelRc, pKernelChannel,
++                                  ROBUST_CHANNEL_RESETCHANNEL_VERIF_ERROR,
++                                  kchannelGetEngineType(pKernelChannel),
++                                  RC_NOTIFIER_SCOPE_CHANNEL);
++        (void)krcErrorNotifyClients_HAL(pGpu, pKernelRc, pKernelChannel,
++                                        ROBUST_CHANNEL_RESETCHANNEL_VERIF_ERROR,
++                                        RC_NOTIFIER_SCOPE_CHANNEL, 0);
++        notified++;
++    }
++
++    NV_PRINTF(LEVEL_NOTICE,
++              "Cold GSP hibernate: marked %u user channel(s) for graphics reset recovery\n",
++              notified);
++}
++
++static NvBool
++_gpuFindPriorSharedVaspace
++(
++    OBJGPU        *pGpu,
++    RsResourceRef *pStopVasRef,
++    OBJVASPACE    *pTargetVAS,
++    NvHandle      *pOutSrcClient,
++    NvHandle      *pOutSrcVas
++)
++{
++    RmClient **ppClient;
++
++    for (ppClient = serverutilGetFirstClientUnderLock();
++         ppClient != NULL;
++         ppClient = serverutilGetNextClientUnderLock(ppClient))
++    {
++        RmClient   *pRmClient = *ppClient;
++        RsClient   *pRsClient;
++        RS_ITERATOR devIt;
++
++        if ((pRmClient == NULL) ||
++            ((pRmClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0))
++            continue;
++
++        pRsClient = staticCast(pRmClient, RsClient);
++        devIt = clientRefIter(pRsClient, NULL, classId(Device), RS_ITERATE_CHILDREN, NV_TRUE);
++        while (clientRefIterNext(pRsClient, &devIt))
++        {
++            RsResourceRef *pDevRef = devIt.pResourceRef;
++            Device        *pDevice = dynamicCast(pDevRef->pResource, Device);
++            RS_ITERATOR    vasIt;
++
++            if ((pDevice == NULL) || (GPU_RES_GET_GPU(pDevice) != pGpu))
++                continue;
++
++            vasIt = clientRefIter(pRsClient, pDevRef, classId(VaSpaceApi), RS_ITERATE_CHILDREN, NV_TRUE);
++            while (clientRefIterNext(pRsClient, &vasIt))
++            {
++                RsResourceRef *pVasRef = vasIt.pResourceRef;
++                VaSpaceApi    *pVasApi;
++
++                if (pVasRef == pStopVasRef)
++                    return NV_FALSE;
++
++                pVasApi = dynamicCast(pVasRef->pResource, VaSpaceApi);
++                if ((pVasApi != NULL) &&
++                    staticCast(pVasApi, RmResource)->bRpcFree &&
++                    (pVasApi->pVASpace == pTargetVAS))
++                {
++                    *pOutSrcClient = pRsClient->hClient;
++                    *pOutSrcVas    = pVasRef->hResource;
++                    return NV_TRUE;
++                }
++            }
++        }
++    }
++
++    return NV_FALSE;
++}
++
++static void
++_gpuPopulateVaspaceAllocParams
++(
++    OBJGPU                           *pGpu,
++    OBJGPUGRP                        *pGpuGrp,
++    Device                           *pDevice,
++    OBJVASPACE                       *pVAS,
++    NV_VASPACE_ALLOCATION_PARAMETERS *pVaParams
++)
++{
++    KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
++    NvU32      vasFlags;
++
++    portMemSet(pVaParams, 0, sizeof(*pVaParams));
++
++    if ((pKernelBus != NULL) && !pGpu->pGpuArch->bGpuArchIsZeroFb &&
++        (pVAS == kbusGetBar1VASpace_HAL(pGpu, pKernelBus)))
++    {
++        pVaParams->index = NV_VASPACE_ALLOCATION_INDEX_GPU_HOST;
++        return;
++    }
++    if ((pGpuGrp != NULL) && (pVAS == pGpuGrp->pGlobalVASpace))
++    {
++        pVaParams->index = NV_VASPACE_ALLOCATION_INDEX_GPU_GLOBAL;
++        return;
++    }
++    if (pVAS == pDevice->pVASpace)
++    {
++        pVaParams->index = NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE;
++        return;
++    }
++
++    pVaParams->index  = NV_VASPACE_ALLOCATION_INDEX_GPU_NEW;
++    pVaParams->vaBase = vaspaceGetVaStart(pVAS);
++    pVaParams->vaSize = (vaspaceGetVaLimit(pVAS) - pVaParams->vaBase) + 1;
++
++    vasFlags = vaspaceGetFlags(pVAS);
++    if (vasFlags & VASPACE_FLAGS_MINIMIZE_PTETABLE_SIZE)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_MINIMIZE_PTETABLE_SIZE;
++    if (vasFlags & VASPACE_FLAGS_RETRY_PTE_ALLOC_IN_SYS)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_RETRY_PTE_ALLOC_IN_SYS;
++    if (vasFlags & VASPACE_FLAGS_SHARED_MANAGEMENT)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_SHARED_MANAGEMENT;
++    if (vasFlags & VASPACE_FLAGS_ENABLE_FAULTING)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_ENABLE_PAGE_FAULTING;
++    if (vasFlags & VASPACE_FLAGS_IS_EXTERNALLY_OWNED)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_IS_EXTERNALLY_OWNED;
++    if (vasFlags & VASPACE_FLAGS_ENABLE_ATS)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_ENABLE_NVLINK_ATS;
++    if (vasFlags & VASPACE_FLAGS_ALLOW_ZERO_ADDRESS)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_ALLOW_ZERO_ADDRESS;
++    if (vasFlags & VASPACE_FLAGS_SKIP_SCRUB_MEMPOOL)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_SKIP_SCRUB_MEMPOOL;
++    if (vasFlags & VASPACE_FLAGS_OPTIMIZE_PTETABLE_MEMPOOL_USAGE)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_OPTIMIZE_PTETABLE_MEMPOOL_USAGE;
++    if (vasFlags & VASPACE_FLAGS_REQUIRE_FIXED_OFFSET)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_REQUIRE_FIXED_OFFSET;
++    if (vasFlags & VASPACE_FLAGS_RESTRICTED_RM_INTERNAL_VALIMITS)
++        pVaParams->flags |= NV_VASPACE_ALLOCATION_FLAGS_VA_INTERNAL_LIMIT;
++
++    if (FLD_TEST_DRF(_VASPACE, _FLAGS, _BIG_PAGE_SIZE, _64K, vasFlags))
++        pVaParams->bigPageSize = NV_VASPACE_BIG_PAGE_SIZE_64K;
++    else if (FLD_TEST_DRF(_VASPACE, _FLAGS, _BIG_PAGE_SIZE, _128K, vasFlags))
++        pVaParams->bigPageSize = NV_VASPACE_BIG_PAGE_SIZE_128K;
++    else
++        pVaParams->bigPageSize = 0;
++}
++
++static NV_STATUS
++_gpuResyncGspStateAfterColdHibernate(OBJGPU *pGpu)
++{
++    NV_STATUS            status         = NV_OK;
++    RM_API              *pRmApi         = GPU_GET_PHYSICAL_RMAPI(pGpu);
++    OBJGPUGRP           *pGpuGrp        = gpumgrGetGpuGrpFromGpu(pGpu);
++    GspStaticConfigInfo *pGSCI          = GPU_GET_GSP_STATIC_INFO(pGpu);
++    KernelDisplay       *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
++    KernelGmmu          *pKernelGmmu    = GPU_GET_KERNEL_GMMU(pGpu);
++    OBJUVM              *pUvm           = GPU_GET_UVM(pGpu);
++    CALL_CONTEXT        *pSavedOuterCtx = NULL;
++    RmClient           **ppClient;
++    NvU32                pass;
++    NvU32                nDevices = 0, nSubdevs = 0, nMem = 0, nVas = 0, nObjs = 0, nEvents = 0, nDetached = 0;
++
++    NV_ASSERT_OK_OR_RETURN(resservSwapTlsCallContext(&pSavedOuterCtx, NULL));
++
++    // 1. Refresh internal GSP client/device/subdevice handles and StateInit-only GSP state.
++    if (pGSCI != NULL)
++    {
++        pGpu->hInternalClient    = pGSCI->hInternalClient;
++        pGpu->hInternalDevice    = pGSCI->hInternalDevice;
++        pGpu->hInternalSubdevice = pGSCI->hInternalSubdevice;
++
++        rmapiControlCacheSetGpuAttrForObject(pGpu->hInternalClient, pGpu->hInternalSubdevice, pGpu);
++        rmapiControlCacheSetGpuAttrForObject(pGpu->hInternalClient, pGpu->hInternalDevice, pGpu);
++    }
++
++    if ((pGpuGrp != NULL) && (pGpuGrp->pGlobalVASpace != NULL))
++    {
++        OBJGVASPACE *pGlobalGVAS = dynamicCast(pGpuGrp->pGlobalVASpace, OBJGVASPACE);
++        if (pGlobalGVAS != NULL)
++        {
++            NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
++                gvaspaceCopyServerRmReservedPdesToServerRm(pGlobalGVAS, pGpu), done);
++        }
++    }
++
++    if (pGpu->userSharedData.pMemDesc != NULL)
++    {
++        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR, gpuRusdInitPhysical_HAL(pGpu), done);
++    }
++
++    if ((pKernelGmmu != NULL) &&
++        !pKernelGmmu->getProperty(pKernelGmmu, PDB_PROP_KGMMU_FAULT_BUFFER_DISABLED))
++    {
++        NvU32 faultIdx;
++        for (faultIdx = 0; faultIdx < NUM_FAULT_BUFFERS; faultIdx++)
++        {
++            if (pKernelGmmu->mmuFaultBuffer[GPU_GFID_PF].pClientShadowFaultBuffer[faultIdx] != NULL)
++            {
++                NV_STATUS fbStatus = kgmmuClientShadowFaultBufferRegister(
++                    pGpu, pKernelGmmu, (FAULT_BUFFER_TYPE)faultIdx);
++                if (fbStatus != NV_OK)
++                {
++                    NV_PRINTF(LEVEL_WARNING,
++                              "Cold GSP resync: shadow fault buffer %u register returned 0x%x\n",
++                              faultIdx, fbStatus);
++                }
++            }
++        }
++    }
++
++    if (pKernelDisplay != NULL)
++    {
++        (void)kdispInitBrightcStateLoad_HAL(pGpu, pKernelDisplay);
++        (void)kdispSetupAcpiEdid_HAL(pGpu, pKernelDisplay);
++
++        if ((pKernelDisplay->pInst != NULL) && (pKernelDisplay->pInst->pInstMemDesc != NULL))
++        {
++            NV2080_CTRL_INTERNAL_DISPLAY_WRITE_INST_MEM_PARAMS instParams = { 0 };
++            MEMORY_DESCRIPTOR *pInstMd = pKernelDisplay->pInst->pInstMemDesc;
++
++            instParams.instMemAddrSpace    = memdescGetAddressSpace(pInstMd);
++            instParams.instMemCpuCacheAttr = memdescGetCpuCacheAttrib(pInstMd);
++            instParams.instMemPhysAddr     = memdescGetPhysAddr(pInstMd, AT_GPU, 0);
++            instParams.instMemSize         = memdescGetSize(pInstMd);
++
++            NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
++                pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
++                                NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM,
++                                &instParams, sizeof(instParams)),
++                done);
++        }
++
++        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
++                            kdispImportImpData_HAL(pKernelDisplay), done);
++    }
++
++    // 2. Detach pre-hibernate user channels/TSGs and their child objects from GSP-RM free RPCs.
++    for (ppClient = serverutilGetFirstClientUnderLock();
++         ppClient != NULL;
++         ppClient = serverutilGetNextClientUnderLock(ppClient))
++    {
++        RmClient   *pRmClient = *ppClient;
++        RsClient   *pRsClient;
++        RS_ITERATOR it;
++
++        if (pRmClient == NULL)
++            continue;
++
++        pRsClient = staticCast(pRmClient, RsClient);
++        it = clientRefIter(pRsClient, NULL, 0, RS_ITERATE_DESCENDANTS, NV_TRUE);
++        while (clientRefIterNext(pRsClient, &it))
++        {
++            RsResourceRef *pRef = it.pResourceRef;
++            RmResource    *pRmRes;
++
++            if ((pRef == NULL) || (pRef->pResource == NULL))
++                continue;
++
++            if (!_gpuRefIsChannelOrChild(pRef))
++                continue;
++
++            if (_gpuGetGpuFromResourceRef(pRef) != pGpu)
++                continue;
++
++            pRmRes = dynamicCast(pRef->pResource, RmResource);
++            if ((pRmRes != NULL) && pRmRes->bRpcFree)
++            {
++                pRmRes->bRpcFree = NV_FALSE;
++                nDetached++;
++            }
++        }
++    }
++
++    // 3. Re-register Device objects on pGpu (pass 0: own/global VASpace, pass 1: cross-client hClientShare).
++    for (pass = 0; pass < 2; pass++)
++    {
++        for (ppClient = serverutilGetFirstClientUnderLock();
++             ppClient != NULL;
++             ppClient = serverutilGetNextClientUnderLock(ppClient))
++        {
++            RmClient   *pRmClient = *ppClient;
++            RsClient   *pRsClient;
++            RS_ITERATOR devIt;
++            NvBool      bClientRootOnGsp = NV_FALSE;
++
++            if ((pRmClient == NULL) ||
++                ((pRmClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0))
++                continue;
++
++            pRsClient = staticCast(pRmClient, RsClient);
++
++            if (pass == 1)
++            {
++                devIt = clientRefIter(pRsClient, NULL, classId(Device), RS_ITERATE_CHILDREN, NV_TRUE);
++                while (clientRefIterNext(pRsClient, &devIt))
++                {
++                    Device *pDevCheck = dynamicCast(devIt.pResourceRef->pResource, Device);
++                    if ((pDevCheck != NULL) && (GPU_RES_GET_GPU(pDevCheck) == pGpu) &&
++                        ((pDevCheck->hClientShare == NV01_NULL_OBJECT) ||
++                         (pDevCheck->hClientShare == pRsClient->hClient)))
++                    {
++                        bClientRootOnGsp = NV_TRUE;
++                        break;
++                    }
++                }
++            }
++
++            devIt = clientRefIter(pRsClient, NULL, classId(Device), RS_ITERATE_CHILDREN, NV_TRUE);
++            while (clientRefIterNext(pRsClient, &devIt))
++            {
++                RsResourceRef *pDevRef = devIt.pResourceRef;
++                Device        *pDevice = dynamicCast(pDevRef->pResource, Device);
++                NvBool         bCrossShare;
++                NvU32          physFlags;
++                CALL_CONTEXT   callCtx = { 0 };
++                CALL_CONTEXT  *pPrevCtx = NULL;
++                NV_STATUS      rpcStatus = NV_OK;
++
++                if ((pDevice == NULL) || (GPU_RES_GET_GPU(pDevice) != pGpu))
++                    continue;
++
++                bCrossShare = (pDevice->hClientShare != NV01_NULL_OBJECT) &&
++                              (pDevice->hClientShare != pRsClient->hClient);
++                if (((pass == 0) && bCrossShare) || ((pass == 1) && !bCrossShare))
++                    continue;
++
++                callCtx.pServer           = &g_resServ;
++                callCtx.pClient           = pRsClient;
++                callCtx.pResourceRef      = pDevRef;
++                callCtx.secInfo.privLevel = rmclientGetCachedPrivilege(pRmClient);
++
++                physFlags = pDevice->deviceAllocFlags &
++                            ~(NV_DEVICE_ALLOCATION_FLAGS_PLUGIN_CONTEXT |
++                              NV_DEVICE_ALLOCATION_FLAGS_HOST_VGPU_DEVICE);
++
++                NV_ASSERT_OK(resservSwapTlsCallContext(&pPrevCtx, &callCtx));
++
++                NV_RM_RPC_ALLOC_SHARE_DEVICE(pGpu,
++                                             pRsClient->hClient,
++                                             pDevRef->hResource,
++                                             pDevice->hClientShare,
++                                             pDevice->hTargetClient,
++                                             pDevice->hTargetDevice,
++                                             pDevRef->externalClassId,
++                                             physFlags,
++                                             pDevice->vaSize,
++                                             pDevice->vaMode,
++                                             !bClientRootOnGsp,
++                                             rpcStatus);
++
++                if ((rpcStatus == NV_OK) && !bCrossShare &&
++                    (pDevice->pVASpace != NULL) &&
++                    ((pGpuGrp == NULL) || (pDevice->pVASpace != pGpuGrp->pGlobalVASpace)))
++                {
++                    OBJGVASPACE *pDevGVAS = dynamicCast(pDevice->pVASpace, OBJGVASPACE);
++                    if (pDevGVAS != NULL)
++                    {
++                        rpcStatus = gvaspaceCopyServerRmReservedPdesToServerRm(pDevGVAS, pGpu);
++                    }
++                }
++
++                NV_ASSERT_OK(resservRestoreTlsCallContext(pPrevCtx));
++
++                if (rpcStatus != NV_OK)
++                {
++                    NV_PRINTF(LEVEL_ERROR,
++                              "Cold GSP resync: Device alloc failed hClient=0x%x hDev=0x%x: 0x%x\n",
++                              pRsClient->hClient, pDevRef->hResource, rpcStatus);
++                    status = rpcStatus;
++                    goto done;
++                }
++
++                bClientRootOnGsp = NV_TRUE;
++                nDevices++;
++            }
++        }
++    }
++
++    // 4. Re-register Subdevice objects on pGpu.
++    for (ppClient = serverutilGetFirstClientUnderLock();
++         ppClient != NULL;
++         ppClient = serverutilGetNextClientUnderLock(ppClient))
++    {
++        RmClient   *pRmClient = *ppClient;
++        RsClient   *pRsClient;
++        RS_ITERATOR devIt;
++
++        if ((pRmClient == NULL) ||
++            ((pRmClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0))
++            continue;
++
++        pRsClient = staticCast(pRmClient, RsClient);
++        devIt = clientRefIter(pRsClient, NULL, classId(Device), RS_ITERATE_CHILDREN, NV_TRUE);
++        while (clientRefIterNext(pRsClient, &devIt))
++        {
++            RsResourceRef *pDevRef = devIt.pResourceRef;
++            Device        *pDevice = dynamicCast(pDevRef->pResource, Device);
++            RS_ITERATOR    subIt;
++
++            if ((pDevice == NULL) || (GPU_RES_GET_GPU(pDevice) != pGpu))
++                continue;
++
++            subIt = clientRefIter(pRsClient, pDevRef, classId(Subdevice), RS_ITERATE_CHILDREN, NV_TRUE);
++            while (clientRefIterNext(pRsClient, &subIt))
++            {
++                RsResourceRef *pSubRef    = subIt.pResourceRef;
++                Subdevice     *pSubdevice = dynamicCast(pSubRef->pResource, Subdevice);
++                CALL_CONTEXT   callCtx    = { 0 };
++                CALL_CONTEXT  *pPrevCtx   = NULL;
++                NV_STATUS      rpcStatus  = NV_OK;
++
++                if (pSubdevice == NULL)
++                    continue;
++
++                callCtx.pServer           = &g_resServ;
++                callCtx.pClient           = pRsClient;
++                callCtx.pResourceRef      = pSubRef;
++                callCtx.secInfo.privLevel = rmclientGetCachedPrivilege(pRmClient);
++
++                NV_ASSERT_OK(resservSwapTlsCallContext(&pPrevCtx, &callCtx));
++                NV_RM_RPC_ALLOC_SUBDEVICE(pGpu,
++                                          pRsClient->hClient,
++                                          pDevRef->hResource,
++                                          pSubRef->hResource,
++                                          pSubRef->externalClassId,
++                                          pSubdevice->subDeviceInst,
++                                          rpcStatus);
++                NV_ASSERT_OK(resservRestoreTlsCallContext(pPrevCtx));
++
++                if (rpcStatus != NV_OK)
++                {
++                    NV_PRINTF(LEVEL_ERROR,
++                              "Cold GSP resync: Subdevice alloc failed hClient=0x%x hSub=0x%x: 0x%x\n",
++                              pRsClient->hClient, pSubRef->hResource, rpcStatus);
++                    status = rpcStatus;
++                    goto done;
++                }
++                nSubdevs++;
++            }
++        }
++    }
++
++    // 4b. Re-register UVM replayable HW fault buffer and access counter buffers if active.
++    if ((pKernelGmmu != NULL) &&
++        !pKernelGmmu->getProperty(pKernelGmmu, PDB_PROP_KGMMU_FAULT_BUFFER_DISABLED))
++    {
++        struct HW_FAULT_BUFFER *pRepFaultBuf =
++            &pKernelGmmu->mmuFaultBuffer[GPU_GFID_PF].hwFaultBuffers[REPLAYABLE_FAULT_BUFFER];
++        const NV2080_CTRL_INTERNAL_GMMU_GET_STATIC_INFO_PARAMS *pGmmuStatic =
++            kgmmuGetStaticInfo(pGpu, pKernelGmmu);
++
++        if ((pRepFaultBuf->pFaultBufferMemDesc != NULL) && (pGmmuStatic != NULL))
++        {
++            NV2080_CTRL_INTERNAL_GMMU_REGISTER_FAULT_BUFFER_PARAMS *pFbParams =
++                portMemAllocNonPaged(sizeof(*pFbParams));
++            if (pFbParams != NULL)
++            {
++                NvU32 numPages = RM_PAGE_ALIGN_UP(pGmmuStatic->replayableFaultBufferSize) / RM_PAGE_SIZE;
++                portMemSet(pFbParams, 0, sizeof(*pFbParams));
++                if (numPages <= NV_ARRAY_ELEMENTS(pFbParams->faultBufferPteArray))
++                {
++                    NV_STATUS fbStatus;
++                    memdescGetPtePhysAddrs(pRepFaultBuf->pFaultBufferMemDesc,
++                                           AT_GPU, 0, RM_PAGE_SIZE,
++                                           numPages, pFbParams->faultBufferPteArray);
++                    pFbParams->hClient = pKernelGmmu->mmuFaultBuffer[GPU_GFID_PF].hFaultBufferClient;
++                    pFbParams->hObject = pKernelGmmu->mmuFaultBuffer[GPU_GFID_PF].hFaultBufferObject;
++                    pFbParams->faultBufferSize = pGmmuStatic->replayableFaultBufferSize;
++                    fbStatus = pRmApi->Control(pRmApi,
++                                               pGpu->hInternalClient,
++                                               pGpu->hInternalSubdevice,
++                                               NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_FAULT_BUFFER,
++                                               pFbParams, sizeof(*pFbParams));
++                    if (fbStatus != NV_OK)
++                    {
++                        NV_PRINTF(LEVEL_WARNING,
++                                  "Cold GSP resync: replayable fault buffer register returned 0x%x\n",
++                                  fbStatus);
++                    }
++                }
++                portMemFree(pFbParams);
++            }
++        }
++    }
++
++    if ((pUvm != NULL) && (pUvm->pAccessCounterBuffers != NULL))
++    {
++        NvU32 acIdx;
++        for (acIdx = 0; acIdx < pUvm->accessCounterBufferCount; acIdx++)
++        {
++            AccessCounterBuffer *pAcBuf = pUvm->pAccessCounterBuffers[acIdx].pAccessCounterBuffer;
++            if ((pAcBuf != NULL) && (pAcBuf->pUvmAccessCntrAllocMemDesc != NULL))
++            {
++                NV2080_CTRL_INTERNAL_UVM_REGISTER_ACCESS_CNTR_BUFFER_PARAMS *pAcParams =
++                    portMemAllocNonPaged(sizeof(*pAcParams));
++                if (pAcParams != NULL)
++                {
++                    NvU32 bufSize = (NvU32)pAcBuf->pUvmAccessCntrAllocMemDesc->Size;
++                    NvU32 numPages = NV_ROUNDUP(bufSize, RM_PAGE_SIZE) / RM_PAGE_SIZE;
++                    portMemSet(pAcParams, 0, sizeof(*pAcParams));
++                    if (numPages <= NV_ARRAY_ELEMENTS(pAcParams->bufferPteArray))
++                    {
++                        NV_STATUS acStatus;
++                        memdescGetPtePhysAddrs(pAcBuf->pUvmAccessCntrAllocMemDesc,
++                                               AT_GPU, 0, RM_PAGE_SIZE,
++                                               numPages, pAcParams->bufferPteArray);
++                        pAcParams->bufferSize = bufSize;
++                        pAcParams->accessCounterIndex = pAcBuf->accessCounterIndex;
++                        acStatus = pRmApi->Control(pRmApi,
++                                                   pUvm->hClient,
++                                                   pUvm->hSubdevice,
++                                                   NV2080_CTRL_CMD_INTERNAL_UVM_REGISTER_ACCESS_CNTR_BUFFER,
++                                                   pAcParams, sizeof(*pAcParams));
++                        if (acStatus != NV_OK)
++                        {
++                            NV_PRINTF(LEVEL_WARNING,
++                                      "Cold GSP resync: access counter %u register returned 0x%x\n",
++                                      acIdx, acStatus);
++                        }
++                    }
++                    portMemFree(pAcParams);
++                }
++            }
++        }
++    }
++
++    // 5. Re-register Memory objects that were explicitly registered with GSP-RM.
++    for (ppClient = serverutilGetFirstClientUnderLock();
++         ppClient != NULL;
++         ppClient = serverutilGetNextClientUnderLock(ppClient))
++    {
++        RmClient   *pRmClient = *ppClient;
++        RsClient   *pRsClient;
++        RS_ITERATOR memIt;
++
++        if ((pRmClient == NULL) ||
++            ((pRmClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0))
++            continue;
++
++        pRsClient = staticCast(pRmClient, RsClient);
++        memIt = clientRefIter(pRsClient, NULL, classId(Memory), RS_ITERATE_DESCENDANTS, NV_TRUE);
++        while (clientRefIterNext(pRsClient, &memIt))
++        {
++            RsResourceRef *pMemRef   = memIt.pResourceRef;
++            Memory        *pMemory   = dynamicCast(pMemRef->pResource, Memory);
++            CALL_CONTEXT   callCtx   = { 0 };
++            CALL_CONTEXT  *pPrevCtx  = NULL;
++            NV_STATUS      rpcStatus = NV_OK;
++
++            if ((pMemory == NULL) || !pMemory->bRegisteredWithGsp ||
++                (pMemory->pGpu != pGpu) || (pMemRef->pParentRef == NULL))
++                continue;
++
++            callCtx.pServer           = &g_resServ;
++            callCtx.pClient           = pRsClient;
++            callCtx.pResourceRef      = pMemRef;
++            callCtx.secInfo.privLevel = rmclientGetCachedPrivilege(pRmClient);
++
++            pMemory->bRegisteredWithGsp = NV_FALSE;
++
++            NV_ASSERT_OK(resservSwapTlsCallContext(&pPrevCtx, &callCtx));
++            rpcStatus = memRegisterWithGsp(pGpu, pRsClient,
++                                           pMemRef->pParentRef->hResource,
++                                           pMemRef->hResource);
++            NV_ASSERT_OK(resservRestoreTlsCallContext(pPrevCtx));
++
++            if (rpcStatus != NV_OK)
++            {
++                NV_PRINTF(LEVEL_WARNING,
++                          "Cold GSP resync: memRegisterWithGsp hClient=0x%x hMem=0x%x returned 0x%x\n",
++                          pRsClient->hClient, pMemRef->hResource, rpcStatus);
++            }
++            else
++            {
++                nMem++;
++            }
++        }
++    }
++
++    // 6. Re-register VaSpaceApi objects on pGpu and copy reserved split-VAS PDEs.
++    for (ppClient = serverutilGetFirstClientUnderLock();
++         ppClient != NULL;
++         ppClient = serverutilGetNextClientUnderLock(ppClient))
++    {
++        RmClient   *pRmClient = *ppClient;
++        RsClient   *pRsClient;
++        RS_ITERATOR devIt;
++
++        if ((pRmClient == NULL) ||
++            ((pRmClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0))
++            continue;
++
++        pRsClient = staticCast(pRmClient, RsClient);
++        devIt = clientRefIter(pRsClient, NULL, classId(Device), RS_ITERATE_CHILDREN, NV_TRUE);
++        while (clientRefIterNext(pRsClient, &devIt))
++        {
++            RsResourceRef *pDevRef = devIt.pResourceRef;
++            Device        *pDevice = dynamicCast(pDevRef->pResource, Device);
++            RS_ITERATOR    vasIt;
++
++            if ((pDevice == NULL) || (GPU_RES_GET_GPU(pDevice) != pGpu))
++                continue;
++
++            vasIt = clientRefIter(pRsClient, pDevRef, classId(VaSpaceApi), RS_ITERATE_CHILDREN, NV_TRUE);
++            while (clientRefIterNext(pRsClient, &vasIt))
++            {
++                RsResourceRef *pVasRef   = vasIt.pResourceRef;
++                VaSpaceApi    *pVasApi   = dynamicCast(pVasRef->pResource, VaSpaceApi);
++                CALL_CONTEXT   callCtx   = { 0 };
++                CALL_CONTEXT  *pPrevCtx  = NULL;
++                NV_STATUS      rpcStatus = NV_OK;
++                NvHandle       hSrcClient = NV01_NULL_OBJECT;
++                NvHandle       hSrcVas    = NV01_NULL_OBJECT;
++                NV_VASPACE_ALLOCATION_PARAMETERS vaParams;
++
++                if ((pVasApi == NULL) || (pVasApi->pVASpace == NULL) ||
++                    !staticCast(pVasApi, RmResource)->bRpcFree)
++                    continue;
++
++                _gpuPopulateVaspaceAllocParams(pGpu, pGpuGrp, pDevice,
++                                               pVasApi->pVASpace, &vaParams);
++
++                callCtx.pServer           = &g_resServ;
++                callCtx.pClient           = pRsClient;
++                callCtx.pResourceRef      = pVasRef;
++                callCtx.secInfo.privLevel = rmclientGetCachedPrivilege(pRmClient);
++
++                NV_ASSERT_OK(resservSwapTlsCallContext(&pPrevCtx, &callCtx));
++
++                if ((vaParams.index == NV_VASPACE_ALLOCATION_INDEX_GPU_NEW) &&
++                    _gpuFindPriorSharedVaspace(pGpu, pVasRef, pVasApi->pVASpace,
++                                               &hSrcClient, &hSrcVas))
++                {
++                    NV_RM_RPC_DUP_OBJECT(pGpu, pRsClient->hClient, pDevRef->hResource,
++                                         pVasRef->hResource, hSrcClient, hSrcVas, 0,
++                                         NV_FALSE, pVasRef, rpcStatus);
++                }
++                else
++                {
++                    NV_RM_RPC_ALLOC_OBJECT(pGpu, pRsClient->hClient, pDevRef->hResource,
++                                           pVasRef->hResource, pVasRef->externalClassId,
++                                           &vaParams, sizeof(vaParams), rpcStatus);
++                    if ((rpcStatus == NV_OK) &&
++                        (vaParams.index == NV_VASPACE_ALLOCATION_INDEX_GPU_NEW))
++                    {
++                        OBJGVASPACE *pGVAS = dynamicCast(pVasApi->pVASpace, OBJGVASPACE);
++                        if (pGVAS != NULL)
++                        {
++                            rpcStatus = gvaspaceCopyServerRmReservedPdesToServerRm(pGVAS, pGpu);
++                        }
++                    }
++                }
++
++                NV_ASSERT_OK(resservRestoreTlsCallContext(pPrevCtx));
++
++                if (rpcStatus != NV_OK)
++                {
++                    NV_PRINTF(LEVEL_WARNING,
++                              "Cold GSP resync: VaSpaceApi alloc hClient=0x%x hVas=0x%x returned 0x%x\n",
++                              pRsClient->hClient, pVasRef->hResource, rpcStatus);
++                    staticCast(pVasApi, RmResource)->bRpcFree = NV_FALSE;
++                }
++                else
++                {
++                    nVas++;
++                }
++            }
++        }
++    }
++
++    // 7. Re-register parameterless bRpcFree Device/Subdevice children (NvDispApi, DispCommon, DispSwObj, TimerApi, etc.).
++    for (ppClient = serverutilGetFirstClientUnderLock();
++         ppClient != NULL;
++         ppClient = serverutilGetNextClientUnderLock(ppClient))
++    {
++        RmClient   *pRmClient = *ppClient;
++        RsClient   *pRsClient;
++        RS_ITERATOR it;
++
++        if ((pRmClient == NULL) ||
++            ((pRmClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0))
++            continue;
++
++        pRsClient = staticCast(pRmClient, RsClient);
++        it = clientRefIter(pRsClient, NULL, 0, RS_ITERATE_DESCENDANTS, NV_TRUE);
++        while (clientRefIterNext(pRsClient, &it))
++        {
++            RsResourceRef *pRef = it.pResourceRef;
++            RsResourceRef *pParentRef;
++            RmResource    *pRmRes;
++            CALL_CONTEXT   callCtx   = { 0 };
++            CALL_CONTEXT  *pPrevCtx  = NULL;
++            NV_STATUS      rpcStatus = NV_OK;
++
++            if ((pRef == NULL) || (pRef->pResource == NULL) || (pRef->pParentRef == NULL))
++                continue;
++
++            pParentRef = pRef->pParentRef;
++            if ((pParentRef->internalClassId != classId(Device)) &&
++                (pParentRef->internalClassId != classId(Subdevice)))
++                continue;
++
++            if ((pRef->internalClassId == classId(Subdevice)) ||
++                (pRef->internalClassId == classId(Memory)) ||
++                (pRef->internalClassId == classId(VaSpaceApi)) ||
++                (pRef->internalClassId == classId(EventApi)) ||
++                (pRef->internalClassId == classId(KernelChannel)) ||
++                (pRef->internalClassId == classId(KernelChannelGroupApi)))
++                continue;
++
++            if (_gpuGetGpuFromResourceRef(pRef) != pGpu)
++                continue;
++
++            pRmRes = dynamicCast(pRef->pResource, RmResource);
++            if ((pRmRes == NULL) || !pRmRes->bRpcFree)
++                continue;
++
++            if ((pRef->internalClassId == classId(KernelSMDebuggerSession)) ||
++                (pRef->internalClassId == classId(UvmChannelRetainer)))
++            {
++                pRmRes->bRpcFree = NV_FALSE;
++                continue;
++            }
++
++            callCtx.pServer           = &g_resServ;
++            callCtx.pClient           = pRsClient;
++            callCtx.pResourceRef      = pRef;
++            callCtx.secInfo.privLevel = rmclientGetCachedPrivilege(pRmClient);
++
++            NV_ASSERT_OK(resservSwapTlsCallContext(&pPrevCtx, &callCtx));
++            NV_RM_RPC_ALLOC_OBJECT(pGpu,
++                                   pRsClient->hClient,
++                                   pParentRef->hResource,
++                                   pRef->hResource,
++                                   pRef->externalClassId,
++                                   NULL, 0,
++                                   rpcStatus);
++            NV_ASSERT_OK(resservRestoreTlsCallContext(pPrevCtx));
++
++            if (rpcStatus != NV_OK)
++            {
++                NV_PRINTF(LEVEL_WARNING,
++                          "Cold GSP resync: object class=0x%x hClient=0x%x hObj=0x%x returned 0x%x\n",
++                          pRef->externalClassId, pRsClient->hClient, pRef->hResource, rpcStatus);
++                pRmRes->bRpcFree = NV_FALSE;
++            }
++            else
++            {
++                nObjs++;
++            }
++        }
++    }
++
++    // 8. Re-register EventApi objects attached to live pGpu resources, and detach channel events.
++    for (ppClient = serverutilGetFirstClientUnderLock();
++         ppClient != NULL;
++         ppClient = serverutilGetNextClientUnderLock(ppClient))
++    {
++        RmClient   *pRmClient = *ppClient;
++        RsClient   *pRsClient;
++        RS_ITERATOR evIt;
++
++        if ((pRmClient == NULL) ||
++            ((pRmClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0))
++            continue;
++
++        pRsClient = staticCast(pRmClient, RsClient);
++        evIt = clientRefIter(pRsClient, NULL, classId(EventApi), RS_ITERATE_DESCENDANTS, NV_TRUE);
++        while (clientRefIterNext(pRsClient, &evIt))
++        {
++            RsResourceRef     *pEvRef     = evIt.pResourceRef;
++            EventApi          *pEvent     = dynamicCast(pEvRef->pResource, EventApi);
++            RsResourceRef     *pSourceRef = NULL;
++            EVENTNOTIFICATION *pNotif     = NULL;
++            NvHandle           hChannel;
++            CALL_CONTEXT       callCtx    = { 0 };
++            CALL_CONTEXT      *pPrevCtx   = NULL;
++            NV_STATUS          rpcStatus  = NV_OK;
++
++            if ((pEvent == NULL) || !staticCast(pEvent, RmResource)->bRpcFree)
++                continue;
++
++            if ((serverutilGetResourceRef(pEvent->hNotifierClient,
++                                          pEvent->hNotifierResource,
++                                          &pSourceRef) != NV_OK) ||
++                (pSourceRef == NULL))
++            {
++                staticCast(pEvent, RmResource)->bRpcFree = NV_FALSE;
++                continue;
++            }
++
++            if (_gpuGetGpuFromResourceRef(pSourceRef) != pGpu)
++                continue;
++
++            if (_gpuRefIsChannelOrChild(pSourceRef) ||
++                (pSourceRef->internalClassId == classId(ContextDma)) ||
++                (pSourceRef->internalClassId == classId(KernelHostVgpuDeviceApi)))
++            {
++                staticCast(pEvent, RmResource)->bRpcFree = NV_FALSE;
++                continue;
++            }
++
++            if (pEvent->pNotifierShare != NULL)
++            {
++                for (pNotif = pEvent->pNotifierShare->pEventList;
++                     pNotif != NULL;
++                     pNotif = pNotif->Next)
++                {
++                    if ((pNotif->hEventClient == pRsClient->hClient) &&
++                        (pNotif->hEvent == pEvRef->hResource))
++                    {
++                        break;
++                    }
++                }
++            }
++
++            if (pNotif == NULL)
++            {
++                staticCast(pEvent, RmResource)->bRpcFree = NV_FALSE;
++                continue;
++            }
++
++            hChannel = (pSourceRef->pParentRef != NULL) ? pSourceRef->pParentRef->hResource : 0;
++
++            callCtx.pServer           = &g_resServ;
++            callCtx.pClient           = pRsClient;
++            callCtx.pResourceRef      = pEvRef;
++            callCtx.secInfo.privLevel = rmclientGetCachedPrivilege(pRmClient);
++
++            NV_ASSERT_OK(resservSwapTlsCallContext(&pPrevCtx, &callCtx));
++            NV_RM_RPC_ALLOC_EVENT(pGpu,
++                                  pRsClient->hClient,
++                                  pEvent->hNotifierClient,
++                                  hChannel,
++                                  pEvent->hNotifierResource,
++                                  pEvRef->hResource,
++                                  pEvRef->externalClassId,
++                                  pNotif->NotifyIndex,
++                                  rpcStatus);
++            NV_ASSERT_OK(resservRestoreTlsCallContext(pPrevCtx));
++
++            if (rpcStatus != NV_OK)
++            {
++                NV_PRINTF(LEVEL_WARNING,
++                          "Cold GSP resync: EventApi alloc hClient=0x%x hEv=0x%x idx=0x%x returned 0x%x\n",
++                          pRsClient->hClient, pEvRef->hResource, pNotif->NotifyIndex, rpcStatus);
++                staticCast(pEvent, RmResource)->bRpcFree = NV_FALSE;
++            }
++            else
++            {
++                nEvents++;
++            }
++        }
++    }
++
++    // 9. Re-apply active Subdevice event notification actions on pGpu.
++    for (ppClient = serverutilGetFirstClientUnderLock();
++         ppClient != NULL;
++         ppClient = serverutilGetNextClientUnderLock(ppClient))
++    {
++        RmClient   *pRmClient = *ppClient;
++        RsClient   *pRsClient;
++        RS_ITERATOR devIt;
++
++        if ((pRmClient == NULL) ||
++            ((pRmClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0))
++            continue;
++
++        pRsClient = staticCast(pRmClient, RsClient);
++        devIt = clientRefIter(pRsClient, NULL, classId(Device), RS_ITERATE_CHILDREN, NV_TRUE);
++        while (clientRefIterNext(pRsClient, &devIt))
++        {
++            RsResourceRef *pDevRef = devIt.pResourceRef;
++            Device        *pDevice = dynamicCast(pDevRef->pResource, Device);
++            RS_ITERATOR    subIt;
++
++            if ((pDevice == NULL) || (GPU_RES_GET_GPU(pDevice) != pGpu))
++                continue;
++
++            subIt = clientRefIter(pRsClient, pDevRef, classId(Subdevice), RS_ITERATE_CHILDREN, NV_TRUE);
++            while (clientRefIterNext(pRsClient, &subIt))
++            {
++                RsResourceRef *pSubRef    = subIt.pResourceRef;
++                Subdevice     *pSubdevice = dynamicCast(pSubRef->pResource, Subdevice);
++                NvU32          evIdx;
++
++                if (pSubdevice == NULL)
++                    continue;
++
++                for (evIdx = 0; evIdx < NV2080_NOTIFIERS_MAXCOUNT; evIdx++)
++                {
++                    NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS notifParams = { 0 };
++                    NV_STATUS ctrlStatus;
++
++                    if ((evIdx == NV2080_NOTIFIERS_TIMER) ||
++                        (pSubdevice->notifyActions[evIdx] ==
++                         NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE))
++                        continue;
++
++                    notifParams.event  = evIdx;
++                    notifParams.action = pSubdevice->notifyActions[evIdx];
++
++                    ctrlStatus = pRmApi->Control(pRmApi,
++                                                 pRsClient->hClient,
++                                                 pSubRef->hResource,
++                                                 NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
++                                                 &notifParams,
++                                                 sizeof(notifParams));
++                    if (ctrlStatus != NV_OK)
++                    {
++                        NV_PRINTF(LEVEL_WARNING,
++                                  "Cold GSP resync: SET_NOTIFICATION ev=0x%x hSub=0x%x returned 0x%x\n",
++                                  evIdx, pSubRef->hResource, ctrlStatus);
++                    }
++                }
++            }
++        }
++    }
++
++    NV_PRINTF(LEVEL_NOTICE,
++              "Cold GSP hibernate resync complete: dev=%u subdev=%u mem=%u vas=%u obj=%u ev=%u detachedChanObj=%u\n",
++              nDevices, nSubdevs, nMem, nVas, nObjs, nEvents, nDetached);
++
++done:
++    NV_ASSERT_OK(resservRestoreTlsCallContext(pSavedOuterCtx));
++    return status;
++}
++
+ // XXX Needs to be further cleaned up. No new code should be placed in this
+ // routine. Please use the per-engine StateLoad() and StateUnload() routines
+ // instead
+@@ -77,6 +1123,7 @@
+ 
+     KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+     KernelGspUnloadMode unloadMode = KGSP_UNLOAD_MODE_SR_SUSPEND;
++    NvBool bColdGspHibernate = NV_FALSE;
+ 
+     if (IS_GSP_CLIENT(pGpu))
+     {
+@@ -91,6 +1138,16 @@
+             // Mode is specifc to S3, as WPR carveout remains preserved
+             unloadMode = KGSP_UNLOAD_MODE_SR_WITH_WPR_IN_SYSMEM;
+         }
++        else if (_gpuUseColdGspHibernate(pGpu) && !(flags & GPU_STATE_FLAGS_PM_SUSPEND))
++        {
++            //
++            // Zero-FB preinitialized-WPR platforms (e.g. GB20B) lack SR_SUSPEND /
++            // SR_RESUME support in GSP-FMC; use the hardware-proven WPR-in-sysmem
++            // PM unload on hibernate entry, then cold-boot + re-sync GSP-RM on resume.
++            //
++            bColdGspHibernate = NV_TRUE;
++            unloadMode = KGSP_UNLOAD_MODE_SR_WITH_WPR_IN_SYSMEM;
++        }
+         else
+         {
+             unloadMode = KGSP_UNLOAD_MODE_SR_SUSPEND;
+@@ -111,6 +1168,12 @@
+     // This is a no-op in CPU-RM
+     NV_ASSERT_OK_OR_GOTO(status, gpuPowerManagementEnterPreUnloadPhysical(pGpu), done);
+ 
++    if (bColdGspHibernate && (pMemoryManager != NULL))
++    {
++        NV_ASSERT_OK_OR_GOTO(status,
++            memmgrDestroyInternalChannels(pGpu, pMemoryManager), done);
++    }
++
+     NV_ASSERT_OK_OR_GOTO(status, gpuStateUnload(pGpu,
+         IS_GPU_GC6_STATE_ENTERING(pGpu) ?
+         GPU_STATE_FLAGS_PRESERVING | GPU_STATE_FLAGS_PM_TRANSITION | GPU_STATE_FLAGS_GC6_TRANSITION :
+@@ -124,7 +1187,9 @@
+ 
+     if (IS_GSP_CLIENT(pGpu))
+     {
+-        status = kgspUnloadRm(pGpu, pKernelGsp, unloadMode, newLevel);
++        status = kgspUnloadRm(pGpu, pKernelGsp, unloadMode,
++                              bColdGspHibernate ?
++                              NV2080_CTRL_GPU_SET_POWER_STATE_GPU_LEVEL_3 : newLevel);
+         if (status != NV_OK)
+         {
+             NV_PRINTF(LEVEL_ERROR, "GSP unload failed at suspend (bootMode 0x%x, newLevel 0x%x): 0x%x\n",
+@@ -163,6 +1228,7 @@
+     OBJSYS         *pSys   = SYS_GET_INSTANCE();
+     OBJCL          *pCl    = SYS_GET_CL(pSys);
+     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
++    NvBool         bColdGspHibernateResume = NV_FALSE;
+ 
+     if (pGpu->powerManagementDepth == NV_PM_DEPTH_OS_LAYER)
+     {
+@@ -222,67 +1288,110 @@
+             goto done;
+         }
+ 
+-        if (IS_GPU_GC6_STATE_EXITING(pGpu))
++        if (!IS_GPU_GC6_STATE_EXITING(pGpu) &&
++            !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_STANDBY) &&
++            _gpuUseColdGspHibernate(pGpu))
+         {
+-            bootMode = KGSP_BOOT_MODE_GC6_EXIT;
++            status = kpmuInitLibosLoggingStructures(pGpu, GPU_GET_KERNEL_PMU(pGpu));
++            if (status != NV_OK)
++            {
++                NV_PRINTF(LEVEL_ERROR, "cannot init libOS PMU logging structures: 0x%x\n", status);
++                _gpuInitLibosLoggingStructuresFailureStore(pGpu, status);
++                GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_LIBOS_LOGGING_INIT_ERROR);
++                goto done;
++            }
++
++            tmrSetCurrentTime_HAL(pGpu, pTmr);
++            libosLogUpdateTimerDelta(&pKernelGsp->logDecode, pTmr->sysTimerOffsetNs);
++
++            status = kgspColdBootResumeFromHibernate(pGpu, pKernelGsp);
++            if (status != NV_OK)
++            {
++                NV_PRINTF(LEVEL_ERROR, "GSP cold boot failed at hibernate resume: 0x%x\n", status);
++                pKernelGsp->bFatalError = NV_TRUE;
++                _gpuGspBootstrapFailureStore(pGpu, status);
++                GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_BOOTSTRAP_ERROR);
++                goto done;
++            }
++
++            status = _gpuResyncGspStateAfterColdHibernate(pGpu);
++            if (status != NV_OK)
++            {
++                NV_PRINTF(LEVEL_ERROR, "GSP state resync failed at hibernate resume: 0x%x\n", status);
++                pKernelGsp->bFatalError = NV_TRUE;
++                _gpuGspBootstrapFailureStore(pGpu, status);
++                GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_BOOTSTRAP_ERROR);
++                goto done;
++            }
++
++            bColdGspHibernateResume = NV_TRUE;
+         }
+         else
+         {
+-            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_STANDBY) &&
+-                pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION) &&
+-                !pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED))
++            if (IS_GPU_GC6_STATE_EXITING(pGpu))
+             {
+-                bootMode = KGSP_BOOT_MODE_SR_WITH_WPR_IN_SYSMEM;
++                bootMode = KGSP_BOOT_MODE_GC6_EXIT;
+             }
+             else
+             {
+-                bootMode = KGSP_BOOT_MODE_SR_RESUME;
++                if ((pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_STANDBY) ||
++                     _gpuUseColdGspHibernate(pGpu)) &&
++                    pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION) &&
++                    !pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED))
++                {
++                    bootMode = KGSP_BOOT_MODE_SR_WITH_WPR_IN_SYSMEM;
++                }
++                else
++                {
++                    bootMode = KGSP_BOOT_MODE_SR_RESUME;
++                }
++
++                status = kpmuInitLibosLoggingStructures(pGpu, GPU_GET_KERNEL_PMU(pGpu));
++                if (status != NV_OK)
++                {
++                    NV_PRINTF(LEVEL_ERROR, "cannot init libOS PMU logging structures: 0x%x\n", status);
++                    _gpuInitLibosLoggingStructuresFailureStore(
++                        pGpu, status);
++
++                    GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_LIBOS_LOGGING_INIT_ERROR);
++
++                    goto done;
++                }
++
++                //
++                // In suspend/resume case, update the GPU time after GFW boot is complete
++                // (to avoid PLM collisions) but before loading GSP-RM ucode (which
++                // consumes the updated GPU time).
++                //
++                tmrSetCurrentTime_HAL(pGpu, pTmr);
++
++                libosLogUpdateTimerDelta(&pKernelGsp->logDecode, pTmr->sysTimerOffsetNs);
+             }
+ 
+-            status = kpmuInitLibosLoggingStructures(pGpu, GPU_GET_KERNEL_PMU(pGpu));
++            status = kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, bootMode);
+             if (status != NV_OK)
+             {
+-                NV_PRINTF(LEVEL_ERROR, "cannot init libOS PMU logging structures: 0x%x\n", status);
+-                _gpuInitLibosLoggingStructuresFailureStore(
++                NV_PRINTF(LEVEL_ERROR, "GSP boot preparation failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
++                _gpuGspPrepareForBootstrapFailureStore(
+                     pGpu, status);
+ 
+-                GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_LIBOS_LOGGING_INIT_ERROR);
++                GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_PREPARE_BOOTSTRAP_ERROR);
+ 
+                 goto done;
+             }
+ 
+-            //
+-            // In suspend/resume case, update the GPU time after GFW boot is complete
+-            // (to avoid PLM collisions) but before loading GSP-RM ucode (which
+-            // consumes the updated GPU time).
+-            //
+-            tmrSetCurrentTime_HAL(pGpu, pTmr);
+-
+-            libosLogUpdateTimerDelta(&pKernelGsp->logDecode, pTmr->sysTimerOffsetNs);
+-        }
+-
+-        status = kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, bootMode);
+-        if (status != NV_OK)
+-        {
+-            NV_PRINTF(LEVEL_ERROR, "GSP boot preparation failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
+-            _gpuGspPrepareForBootstrapFailureStore(
+-                pGpu, status);
+-
+-            GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_PREPARE_BOOTSTRAP_ERROR);
+-
+-            goto done;
+-        }
+-
+-        status = kgspBootstrap_HAL(pGpu, pKernelGsp, bootMode);
+-        if (status != NV_OK)
+-        {
+-            NV_PRINTF(LEVEL_ERROR, "GSP boot failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
+-            _gpuGspBootstrapFailureStore(
+-                pGpu, status);
++            status = kgspBootstrap_HAL(pGpu, pKernelGsp, bootMode);
++            if (status != NV_OK)
++            {
++                NV_PRINTF(LEVEL_ERROR, "GSP boot failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
++                pKernelGsp->bFatalError = NV_TRUE;
++                _gpuGspBootstrapFailureStore(
++                    pGpu, status);
+ 
+-            GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_BOOTSTRAP_ERROR);
++                GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_BOOTSTRAP_ERROR);
+ 
+-            goto done;
++                goto done;
++            }
+         }
+     }
+     else
+@@ -317,6 +1426,10 @@
+ 
+     if (status != NV_OK)
+     {
++        if (IS_GSP_CLIENT(pGpu))
++        {
++            GPU_GET_KERNEL_GSP(pGpu)->bFatalError = NV_TRUE;
++        }
+         GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_STATE_LOAD_ERROR);
+         goto done;
+     }
+@@ -327,13 +1440,27 @@
+     status = gpuPowerManagementResumePostLoadPhysical(pGpu);
+     if (status != NV_OK)
+     {
++        if (IS_GSP_CLIENT(pGpu))
++        {
++            GPU_GET_KERNEL_GSP(pGpu)->bFatalError = NV_TRUE;
++        }
+         GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_RESUME_POST_LOAD_ERROR);
+         goto done;
+     }
+ 
++    if (bColdGspHibernateResume)
++    {
++        _gpuNotifyUserChannelsOnColdHibernate(pGpu);
++    }
++
+     NV_PRINTF(LEVEL_NOTICE, "Adapter now in D0 state\n");
+ 
+ done:
++    if ((status != NV_OK) && IS_GSP_CLIENT(pGpu))
++    {
++        GPU_GET_KERNEL_GSP(pGpu)->bFatalError = NV_TRUE;
++        gpuMarkDeviceForReset(pGpu);
++    }
+     if (!IS_GPU_GC6_STATE_EXITING(pGpu))
+     {
+         if (IS_GSP_CLIENT(pGpu))
+@@ -673,6 +1800,26 @@
+         NV_PRINTF(LEVEL_NOTICE, "Beginning APM Suspend\n");
+     }
+ 
++    if (_gpuUseColdGspHibernate(pGpu))
++    {
++        KernelWatchdog *pKernelWatchdog = GPU_GET_KERNEL_WATCHDOG(pGpu);
++        NvU32           gpuInst         = gpuGetInstance(pGpu);
++
++        if (gpuInst < NV_MAX_DEVICES)
++            s_coldHibWatchdogFlags[gpuInst] = 0;
++
++        if ((pKernelWatchdog != NULL) &&
++            ((pKernelWatchdog->watchdogState.flags & WATCHDOG_FLAGS_INITIALIZED) != 0))
++        {
++            if (gpuInst < NV_MAX_DEVICES)
++                s_coldHibWatchdogFlags[gpuInst] = pKernelWatchdog->watchdogState.flags;
++
++            (void)kwdtWatchdogShutdown(pGpu, pKernelWatchdog);
++            portMemSet(&pKernelWatchdog->watchdogChannelInfo, 0,
++                       sizeof(pKernelWatchdog->watchdogChannelInfo));
++        }
++    }
++
+     pGpu->setProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH, NV_TRUE);
+ 
+     gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_POWER_SUSPEND, NULL, 0, 0, 0);
+@@ -701,6 +1848,12 @@
+ 
+     pGpu->setProperty(pGpu, PDB_PROP_GPU_IN_PM_RESUME_CODEPATH, NV_TRUE);
+ 
++    resumeStatus = _gpuPollCFGAndCheckD3Hot(pGpu);
++    if (resumeStatus != NV_OK)
++    {
++        NV_PRINTF(LEVEL_ERROR, "Polling BAR0 or BAR firewall timeout\n");
++    }
++
+     resumeStatus = gpuPowerManagementResume(pGpu, NV2080_CTRL_GPU_SET_POWER_STATE_GPU_LEVEL_7, GPU_STATE_FLAGS_PM_HIBERNATE);
+ 
+     pGpu->setProperty(pGpu, PDB_PROP_GPU_IN_HIBERNATE, NV_FALSE);
+@@ -710,6 +1863,37 @@
+     // reset PM depth on resume
+     pGpu->powerManagementDepth = NV_PM_DEPTH_NONE;
+ 
++    if ((resumeStatus == NV_OK) && _gpuUseColdGspHibernate(pGpu))
++    {
++        KernelWatchdog *pKernelWatchdog = GPU_GET_KERNEL_WATCHDOG(pGpu);
++        NvU32           gpuInst         = gpuGetInstance(pGpu);
++        NvU32           savedWdFlags    = (gpuInst < NV_MAX_DEVICES) ?
++                                          s_coldHibWatchdogFlags[gpuInst] : 0;
++
++        if (gpuInst < NV_MAX_DEVICES)
++            s_coldHibWatchdogFlags[gpuInst] = 0;
++
++        if ((pKernelWatchdog != NULL) &&
++            ((savedWdFlags & WATCHDOG_FLAGS_INITIALIZED) != 0))
++        {
++            NV_STATUS wdStatus = kwdtWatchdogInit_HAL(pGpu, pKernelWatchdog);
++            if (wdStatus == NV_OK)
++            {
++                if ((savedWdFlags & WATCHDOG_FLAGS_DISABLED) != 0)
++                    kwdtWatchdogDisable(pKernelWatchdog);
++                if ((savedWdFlags & WATCHDOG_FLAGS_PAUSED) != 0)
++                    kwdtWatchdogPause(pKernelWatchdog);
++            }
++            else
++            {
++                NV_PRINTF(LEVEL_WARNING,
++                          "Cold GSP hibernate: kwdtWatchdogInit returned 0x%x\n",
++                          wdStatus);
++                kwdtWatchdogDisable(pKernelWatchdog);
++            }
++        }
++    }
++
+     if ((pPfm != NULL) && pPfm->getProperty(pPfm, PDB_PROP_PFM_SUPPORTS_ACPI))
+     {
+         NV_PRINTF(LEVEL_NOTICE, "Ending transition from D4 to D0\n");
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -6430,7 +6430,9 @@
+         _kgspHeartbeatInit(pGpu, pKernelGsp);
+     }
+ 
+-    if (pKernelGsp->pExternalBindata != NULL)
++    if ((pKernelGsp->pExternalBindata != NULL) &&
++        !(pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION) &&
++          !pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED)))
+     {
+         memdescFree(pKernelGsp->pExternalBindata);
+         memdescDestroy(pKernelGsp->pExternalBindata);
+@@ -6930,6 +6932,135 @@
+     }
+ 
+     return status;
++}
++
++/*!
++ * Cold-boot GSP-RM via KGSP_BOOT_MODE_NORMAL on hibernate resume for Zero-FB
++ * platforms with a firmware-preinitialized WPR2 carveout (e.g. GB20B) whose
++ * GSP-FMC does not implement SR_SUSPEND / SR_RESUME.
++ */
++NV_STATUS
++kgspColdBootResumeFromHibernate
++(
++    OBJGPU    *pGpu,
++    KernelGsp *pKernelGsp
++)
++{
++    NV_STATUS    status      = NV_OK;
++    GSP_FIRMWARE gspFwCached = { 0 };
++    NvU32        i;
++
++    if (!IS_GSP_CLIENT(pGpu))
++        return NV_OK;
++
++    pKernelGsp->bInInit = NV_TRUE;
++
++    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
++        GspMsgQueuesReinit(pGpu, pKernelGsp->pMQCollection), done);
++
++    if ((pKernelGsp->pRpc != NULL) && (pKernelGsp->pRpc->pMessageQueueInfo != NULL))
++    {
++        pKernelGsp->pRpc->message_buffer =
++            (NvU32 *)pKernelGsp->pRpc->pMessageQueueInfo->pRpcMsgBuf;
++        pKernelGsp->pRpc->sequence     = 0;
++        pKernelGsp->pRpc->timeoutCount = 0;
++        pKernelGsp->pRpc->bQuietPrints = NV_FALSE;
++    }
++
++    if (pKernelGsp->pNotifyOpSurf != NULL)
++    {
++        portMemSet(pKernelGsp->pNotifyOpSurf, 0, sizeof(*pKernelGsp->pNotifyOpSurf));
++    }
++
++    for (i = 0; i < pKernelGsp->logDecode.numLogBuffers; i++)
++    {
++        LIBOS_LOG_DECODE_LOG *pDecodeLog = &pKernelGsp->logDecode.log[i];
++        if ((pDecodeLog->physicLogBuffer != NULL) && (pDecodeLog->logBufferSize != 0))
++        {
++            portMemSet((void *)pDecodeLog->physicLogBuffer, 0, pDecodeLog->logBufferSize);
++        }
++        pDecodeLog->previousPut = 0;
++        pDecodeLog->putCopy     = 0;
++        pDecodeLog->putIter     = 0;
++    }
++
++    NV_CHECK_OR_ELSE(LEVEL_ERROR, pKernelGsp->pWprMetaHopper != NULL,
++                     { status = NV_ERR_INVALID_STATE; goto done; });
++
++    gspFwCached.imageSize = pKernelGsp->pWprMetaHopper->sizeOfRadix3Elf;
++    portMemSet(pKernelGsp->pWprMetaHopper, 0, sizeof(*pKernelGsp->pWprMetaHopper));
++    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
++        kgspPopulateWprMeta_HAL(pGpu, pKernelGsp, &gspFwCached), done);
++
++    {
++        NvBool bSavedPmCodepath = pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH);
++        pGpu->setProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH, NV_FALSE);
++
++        kgspSetupLibosInitArgs(pGpu, pKernelGsp);
++        kgspPopulateGspRmInitArgs(pGpu, pKernelGsp, NULL);
++
++        status = _kgspPrepareRegistry(pGpu, pKernelGsp);
++        if (status == NV_OK)
++        {
++            status = _kgspPrepareSystemInfo(pGpu, pKernelGsp);
++        }
++
++        pGpu->setProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH, bSavedPmCodepath);
++        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR, status, done);
++    }
++
++    threadStateResetTimeout(pGpu);
++
++    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
++        kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, KGSP_BOOT_MODE_NORMAL), done);
++
++    status = kgspBootstrap_HAL(pGpu, pKernelGsp, KGSP_BOOT_MODE_NORMAL);
++    if (status != NV_OK)
++    {
++        NV_PRINTF(LEVEL_ERROR, "Cold GSP-RM bootstrap after hibernate failed: 0x%x\n", status);
++        (void)kgspHealthCheck_HAL(pGpu, pKernelGsp);
++        goto done;
++    }
++
++#if KERNEL_GSP_TRACING_RATS_ENABLED
++    if ((pKernelGsp->pRatsCrashBufferRawMemDesc != NULL) &&
++        (pKernelGsp->pLibosRatsCrashBufferRawMemDesc != NULL))
++    {
++        NV_STATUS ratsStatus = NV_OK;
++        NV_RM_RPC_INIT_GSP_TRACE_CRASH_BUFFER(
++            pGpu,
++            ratsStatus,
++            memdescGetPhysAddr(pKernelGsp->pRatsCrashBufferRawMemDesc, AT_GPU, 0),
++            memdescGetSize(pKernelGsp->pRatsCrashBufferRawMemDesc),
++            memdescGetPhysAddr(pKernelGsp->pLibosRatsCrashBufferRawMemDesc, AT_GPU, 0),
++            memdescGetSize(pKernelGsp->pLibosRatsCrashBufferRawMemDesc));
++        if (ratsStatus != NV_OK)
++        {
++            NV_PRINTF(LEVEL_WARNING,
++                      "RATS crash buffer re-init after hibernate returned 0x%x\n",
++                      ratsStatus);
++        }
++    }
++#endif
++
++    _kgspInitGpuProperties(pGpu);
++    kgspPopulateSrRegionsInfo_HAL(pGpu, pKernelGsp);
++
++done:
++    portMemFree(pKernelGsp->pEncodedSystemInfo);
++    pKernelGsp->pEncodedSystemInfo = NULL;
++
++    portMemFree(pKernelGsp->pRegTable);
++    pKernelGsp->pRegTable = NULL;
++
++    pKernelGsp->bInInit = NV_FALSE;
++
++    if (status != NV_OK)
++    {
++        kgspDumpGspLogs(pKernelGsp, NV_TRUE);
++    }
++
++    return status;
+ }
+ 
+ /*!
+--- a/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
++++ b/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
+@@ -339,6 +339,55 @@
+     return nvStatus;
+ }
+ 
++NV_STATUS GspMsgQueuesReinit(OBJGPU *pGpu, MESSAGE_QUEUE_COLLECTION *pMQCollection)
++{
++    MESSAGE_QUEUE_INFO *pMQI;
++    NV_STATUS nvStatus = NV_OK;
++    NvU32 cmdHead, cmdTail;
++    int nRet;
++
++    NV_ASSERT_OR_RETURN(pMQCollection != NULL, NV_ERR_INVALID_STATE);
++    pMQI = &pMQCollection->rpcQueues[RPC_TASK_RM_QUEUE_IDX];
++    NV_ASSERT_OR_RETURN(pMQI->pCommandQueue != NULL && pMQI->pStatusQueue != NULL &&
++                        pMQI->pMetaData != NULL, NV_ERR_INVALID_STATE);
++
++    portMemSet(pMQI->pCommandQueue, 0, pMQI->commandQueueSize);
++    portMemSet(pMQI->pStatusQueue, 0, pMQI->statusQueueSize);
++    portMemSet(pMQI->pMetaData, 0, msgqGetMetaSize());
++    pMQI->hQueue = NULL;
++    pMQI->txBufferFull = 0;
++
++    nRet = msgqInit(&pMQI->hQueue, pMQI->pMetaData);
++    if (nRet < 0)
++    {
++        NV_PRINTF(LEVEL_ERROR, "msgqInit failed on reinit: %d\n", nRet);
++        return NV_ERR_GENERIC;
++    }
++
++    NV_ASSERT_OK_OR_RETURN(gpuGetGspMsgQueueRegisters(pGpu, RPC_TASK_RM_QUEUE_IDX,
++                                                      &cmdHead, &cmdTail, NULL, NULL));
++
++    nRet = msgqTxCreate(pMQI->hQueue,
++                        pMQI->pCommandQueue,
++                        pMQI->commandQueueSize,
++                        pMQI->queueElementSizeMin,
++                        pMQI->queueHeaderAlign,
++                        pMQI->queueElementAlign,
++                        pGpu,
++                        cmdHead,
++                        cmdTail);
++    if (nRet < 0)
++    {
++        NV_PRINTF(LEVEL_ERROR, "msgqTxCreate failed on reinit: %d\n", nRet);
++        return NV_ERR_GENERIC;
++    }
++
++    pMQI->pRpcMsgBuf = gspMsgQueueGetRpcMessageHeader(pMQI, pMQI->pCmdQueueElement);
++    portAtomicMemoryFenceFull();
++
++    return nvStatus;
++}
++
+ NV_STATUS GspStatusQueueInit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO **ppMQI)
+ {
+     NV_STATUS  nvStatus = NV_ERR_GENERIC;
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/arch/pascal/mem_mgr_scrub_gp100.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/arch/pascal/mem_mgr_scrub_gp100.c
+@@ -48,8 +48,14 @@
+     NvBool           bIsMIGEnabled = IS_MIG_ENABLED(pGpu);
+     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+     NvBool bIsVgpuLegacyPolicy = (pKernelMIGManager != NULL) && kmigmgrUseLegacyVgpuPolicy(pGpu, pKernelMIGManager);
++    NvBool bColdGspHibernateResume =
++        IS_GSP_CLIENT(pGpu) &&
++        pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_HIBERNATE) &&
++        pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION) &&
++        !pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED);
+ 
+-    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) &&
++        !bColdGspHibernateResume)
+         return NV_OK;
+ 
+     if (!memmgrIsScrubOnFreeEnabled(pMemoryManager))
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/vaspace_api.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/vaspace_api.c
+@@ -250,6 +250,7 @@
+             {
+                 goto done;
+             }
++            staticCast(pVaspaceApi, RmResource)->bRpcFree = NV_TRUE;
+         }
+     }
+ 
+@@ -450,6 +451,10 @@
+                              hVASpaceSrc, 0,
+                              NV_FALSE, // destructor explicitly issues RPC_FREE
+                              pCallContext->pResourceRef, status);
++        if (status == NV_OK)
++        {
++            staticCast(pVaspaceApi, RmResource)->bRpcFree = NV_TRUE;
++        }
+     }
+ 
+ 
+@@ -522,10 +527,13 @@
+     // In case of SR-IOV, the BAR1 is managed by the guest. So, no need
+     // to communicate with the host for BAR1 VA.
+     //
+-    if ((IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu)) && !bBar1VA)
++    if ((IS_VIRTUAL(pGpu) ||
++        (IS_GSP_CLIENT(pGpu) && staticCast(pVaspaceApi, RmResource)->bRpcFree)) && !bBar1VA)
+     {
+         NV_RM_RPC_FREE(pGpu, hClient, hParent, hVASpace, status);
+-        NV_ASSERT((status == NV_OK) || (status == NV_ERR_GPU_IN_FULLCHIP_RESET));
++        staticCast(pVaspaceApi, RmResource)->bRpcFree = NV_FALSE;
++        NV_ASSERT((status == NV_OK) || (status == NV_ERR_GPU_IN_FULLCHIP_RESET) ||
++                  (status == NV_ERR_OBJECT_NOT_FOUND) || (status == NV_ERR_INVALID_OBJECT_HANDLE));
+     }
+ 
+     NV_PRINTF(LEVEL_INFO,
+--- a/src/nvidia/src/kernel/gpu/sec2/arch/blackwell/kernel_sec2_gb20b.c
++++ b/src/nvidia/src/kernel/gpu/sec2/arch/blackwell/kernel_sec2_gb20b.c
+@@ -759,6 +759,13 @@
+     pGspImageSize = bindataGetBufferSize(pGspImage);
+     pGspImageMapSize = NV_ALIGN_UP(pGspImageSize, 0x1000);
+ 
++    if (pKernelSec2->pGspFmcMemdesc != NULL)
++    {
++        memdescFree(pKernelSec2->pGspFmcMemdesc);
++        memdescDestroy(pKernelSec2->pGspFmcMemdesc);
++        pKernelSec2->pGspFmcMemdesc = NULL;
++    }
++
+     status = memdescCreate(&pKernelSec2->pGspFmcMemdesc, pGpu, pGspImageMapSize,
+                            0, NV_TRUE, ADDR_SYSMEM, NV_MEMORY_CACHED, flags);
+     NV_ASSERT_OR_GOTO(status == NV_OK, failed);
+--- a/src/nvidia/src/kernel/rmapi/event_api.c
++++ b/src/nvidia/src/kernel/rmapi/event_api.c
+@@ -168,6 +168,10 @@
+                                       pResourceRef->externalClassId,
+                                       pNv0050AllocParams->notifyIndex,
+                                       rmStatus);
++                if (rmStatus == NV_OK)
++                {
++                    staticCast(pEvent, RmResource)->bRpcFree = NV_TRUE;
++                }
+             }
+         }
+ 
+@@ -301,7 +305,23 @@
+                     // paravirtualized systems, we always need to use the RPC to
+                     // host RM.
+                     //
+-                    NV_RM_RPC_FREE(pGpu, hEventClient, hEventClient, hEvent, status);
++                    RsResourceRef *pEventRef = NULL;
++                    EventApi *pEventObj = NULL;
++                    if (IS_GSP_CLIENT(pGpu) &&
++                        (serverutilGetResourceRef(hEventClient, hEvent, &pEventRef) == NV_OK) &&
++                        (pEventRef != NULL))
++                    {
++                        pEventObj = dynamicCast(pEventRef->pResource, EventApi);
++                    }
++                    if (!IS_GSP_CLIENT(pGpu) || (pEventObj == NULL) ||
++                        staticCast(pEventObj, RmResource)->bRpcFree)
++                    {
++                        NV_RM_RPC_FREE(pGpu, hEventClient, hEventClient, hEvent, status);
++                        if (pEventObj != NULL)
++                        {
++                            staticCast(pEventObj, RmResource)->bRpcFree = NV_FALSE;
++                        }
++                    }
+                 }
+             }
+             else
