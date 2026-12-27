@@ -18,6 +18,7 @@ and are live on `lore.kernel.org`:
 | `0003-ACPI-thermal-Skip-NVIDIA-N1x-power-telemetry-zones.patch` | `linux-pm` (`linux-acpi`) | <https://lore.kernel.org/r/20261224-acpi-thermal-skip-n1x-power-zones-v1-1-429fdfd2159b@how.dk> |
 | `platform/x86: ideapad-laptop: Drop unused SERIO_I8042 dependency` (`linux-7.5`) | `pdx86/for-next` | <https://lore.kernel.org/r/20261227-ideapad-drop-serio-i8042-v1-1-b8424207e52c@how.dk> |
 | `arm64: hibernate: clean and invalidate pages to PoC across snapshot and restore` (`linux-7.5`) | `arm64` / `linux-pm` | <https://lore.kernel.org/r/20261227-arm64-hibernate-poc-v1-1-244055d0b6b0@how.dk> |
+| `platform/lenovo: Enable ARM64 builds and Lenovo Yoga Pro 9 15N1X11 (83SR)` (6-patch series: `drivers/platform/lenovo/` move, `IDEA4003` VPC, `wmi-other` deconfliction & `83SR` read-only fan DMI quirk, `wmi-gamezone` `SMARTFAN_SUP=0`, `ideapad-laptop` `83SR` WMI kbd-backlight OSD) | `pdx86/for-next` | <https://lore.kernel.org/r/20261227-lenovo-arm64-83sr-v1-0-8e873b6646fc@how.dk> |
 
 Once merged into a mainline release we rebase onto, these files are deleted directly.
 
@@ -33,17 +34,6 @@ reach mainline Linux:
 1. **`0001-nvme-pci-Use-simple-suspend-on-NVIDIA-N1x-laptops.patch`** (and `linux-7.5/` rebase)
    * **Target:** `linux-nvme@lists.infradead.org` (`drivers/nvme/host/pci.c`)
    * **Why staged:** Selects `NVME_QUIRK_SIMPLE_SUSPEND` via ACPI (`NVDA6210` + `NVDA0200`) across all NVIDIA N1X laptops (measured `0.94 W` average system drain over 45.8 min `s2idle` on `83SR`). Held until N1X `Standby-DRIPS` (`NVDA6210`) lands in mainline so the patch solves a reproducible bug on a vanilla mainline kernel.
-2. **`linux-7.5/0001..0007` — `platform/lenovo` ARM64 & `IDEA4003` enablement series**
-   * **Target:** `platform-driver-x86@vger.kernel.org` (`pdx86/for-next`, Linux `7.5+`)
-   * **Commits:**
-     1. `platform/x86: ideapad-laptop: Drop unused SERIO_I8042 dependency`
-     2. `platform: Move Lenovo platform drivers to drivers/platform/lenovo` (mirroring `drivers/platform/asus`, enabling `ideapad-laptop`, `lenovo-wmi-gamezone`, `lenovo-wmi-other`, etc. on `ARM64` now that `ACPI_WMI` is arch-independent in `7.5`)
-     3. `platform/lenovo: ideapad-laptop: Add support for IDEA4003 ACPI VPC` (`GBMD`/`SBMC` 80% battery conservation mode + `SW_CAMERA_LENS_COVER` privacy switch)
-     4. `platform/lenovo: ideapad-laptop: Support WMI keyboard backlight OSD events` (lazy read-only `0x40..0x43` tristate-auto `platform::kbd_backlight` OSD notifications)
-     5. `platform/lenovo: wmi-other: Add IDEA4003 to battery hook deconfliction list` (yields battery hook registration cleanly to `ideapad-laptop`)
-     6. `platform/lenovo: wmi-other: Expose read-only fan RPM channels without min/max data` (exposes `fan1`/`fan2` RPM via `LWMI_SUPP_GET` when `LENOVO_FAN_TEST_DATA` is absent)
-     7. `platform/lenovo: wmi-gamezone: Probe thermal mode when SmartFan version query returns 0` (registers `low-power`/`balanced`/`performance` `platform_profile` via `SMARTFAN_GET` when `0x2B` is stubbed to `0`)
-   * **Why staged:** Synchronous EC calls (`FFH offset 0x2` / `acpi_ffh_ffa_direct_req2`) are already in mainline Linux `7.5`, while asynchronous EC notifications (`ARML0002` in `1010-n1x-ffa-ec.patch`) are still pending upstream; `wmi-other` read-only fan exposure will also be scoped as an `83SR` DMI quirk so x86 Legion models with unpopulated `capdata00` slots are unaffected.
 
 ---
 
