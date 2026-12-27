@@ -16,6 +16,8 @@ and are live on `lore.kernel.org`:
 |---|---|---|
 | `0001-HID-recognize-Win8-PTPHQA-certification-blob-on-Digitizers-page.patch`<br>`0002-selftests-hid-add-test-for-Win8-PTP-with-0x000d00c5-PTPHQA.patch` | `hid/for-next` (`linux-input`) | <https://lore.kernel.org/r/20261224-hid-win8-ptphqa-digitizer-page-v1-0-7b188e5f0fb5@how.dk> |
 | `0003-ACPI-thermal-Skip-NVIDIA-N1x-power-telemetry-zones.patch` | `linux-pm` (`linux-acpi`) | <https://lore.kernel.org/r/20261224-acpi-thermal-skip-n1x-power-zones-v1-1-429fdfd2159b@how.dk> |
+| `platform/x86: ideapad-laptop: Drop unused SERIO_I8042 dependency` (`linux-7.5`) | `pdx86/for-next` | <https://lore.kernel.org/r/20261227-ideapad-drop-serio-i8042-v1-1-b8424207e52c@how.dk> |
+| `arm64: hibernate: clean and invalidate pages to PoC across snapshot and restore` (`linux-7.5`) | `arm64` / `linux-pm` | <https://lore.kernel.org/r/20261227-arm64-hibernate-poc-v1-1-244055d0b6b0@how.dk> |
 
 Once merged into a mainline release we rebase onto, these files are deleted directly.
 
@@ -41,7 +43,7 @@ reach mainline Linux:
      5. `platform/lenovo: wmi-other: Add IDEA4003 to battery hook deconfliction list` (yields battery hook registration cleanly to `ideapad-laptop`)
      6. `platform/lenovo: wmi-other: Expose read-only fan RPM channels without min/max data` (exposes `fan1`/`fan2` RPM via `LWMI_SUPP_GET` when `LENOVO_FAN_TEST_DATA` is absent)
      7. `platform/lenovo: wmi-gamezone: Probe thermal mode when SmartFan version query returns 0` (registers `low-power`/`balanced`/`performance` `platform_profile` via `SMARTFAN_GET` when `0x2B` is stubbed to `0`)
-   * **Why staged:** `IDEA4003.GBMD()` and `WMIU`/`GZFD` notifications depend on the N1X `ARM FFH offset 0x4` EC OpRegion handler (`1010-n1x-ffa-ec.patch`). Ready to send as soon as N1X FFA EC support is posted upstream (patches 6 and 7 are also pure WMI improvements useful on x86 Lenovo models).
+   * **Why staged:** Synchronous EC calls (`FFH offset 0x2` / `acpi_ffh_ffa_direct_req2`) are already in mainline Linux `7.5`, while asynchronous EC notifications (`ARML0002` in `1010-n1x-ffa-ec.patch`) are still pending upstream; `wmi-other` read-only fan exposure will also be scoped as an `83SR` DMI quirk so x86 Legion models with unpopulated `capdata00` slots are unaffected.
 
 ---
 
@@ -65,5 +67,5 @@ reach mainline Linux:
   * ARM64 `FFixedHW` FF-A Direct Req2 (`drivers/acpi/arm64/ffh.c`, `offset == 2`)
   * Architecture-independent `CONFIG_ACPI_WMI`, allowing our staged 7-patch `drivers/platform/lenovo/` (`ideapad-laptop` `IDEA4003` + `lenovo-wmi-gamezone` + `lenovo-wmi-other`) series to replace the local `lenovo-arm64-vpc` driver
   * `sbsa_gwdt` system sleep PM ops, `cppc_cpufreq` `auto_sel` hotplug save/restore, `ucsi_init_work` `-EAGAIN` retry (`1083`), and `tb_apple_add_links` cleanup
-* **`nvidia-620.85.02/`:** Patches against `NVIDIA/open-gpu-kernel-modules` `620.85.02` enabling OLED eDP AUX brightness with DisplayID 2.0 Type VII luminance range parsing (`4.0..507.5 nits` in `nvidia-0003`), upstream PR [`NVIDIA/open-gpu-kernel-modules#1572`](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1572) fixing the 3-second DPMS `Flip event timeout on head 0` / `mode_config.mutex` deadlock (`nvidia-0015`), USB4 DisplayPort link retraining, `GB20B` hibernation stability (`nvidia-0011`, `nvidia-0013`), and Linux `7.4`/`7.5` API compatibility via upstream PR [`NVIDIA/open-gpu-kernel-modules#1608`](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1608) (`nvidia-0014`) + `dma_buf_map_sgt` (`nvidia-0016`).
-* **Camera (`n1x_cam`):** Maintained separately in **[`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera)** (`1.1.0-3` with symmetric idle power-off across `s2idle` and modular `upstream/` `linux-media` RFC layout; verified with DKMS on both `7.4.0-7.5pre-n1x-debian` and `7.3.6-n1x-debian`).
+* **`nvidia-620.85.02/`:** Patches against `NVIDIA/open-gpu-kernel-modules` `620.85.02` enabling OLED eDP AUX brightness with DisplayID 2.0 Type VII luminance range parsing (`4.0..507.5 nits` in `nvidia-0003`), upstream PR [`NVIDIA/open-gpu-kernel-modules#1572`](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1572) fixing the 3-second DPMS `Flip event timeout on head 0` / `mode_config.mutex` deadlock (`nvidia-0015`), USB4 DisplayPort link retraining, `GB20B` hibernation stability (`nvidia-0011`, `nvidia-0013`), and Linux `7.4`/`7.5` API compatibility via upstream PR [`NVIDIA/open-gpu-kernel-modules#1608`](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1608) (`nvidia-0014`) + our submitted PR [`NVIDIA/open-gpu-kernel-modules#1729`](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1729) (`nvidia-0016`, `dma_buf_map_sgt`).
+* **Camera (`n1x_cam`):** Maintained separately in **[`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera)** (`1.1.1-1` with dynamic `i2c-NVDA2810:00` lookup for Omarchy/Arch & Debian, `n1x_ccu.bin` SHA256/MD5 verification, symmetric idle power-off across `s2idle`, and modular `upstream/` `linux-media` RFC layout).
