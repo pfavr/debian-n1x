@@ -16,9 +16,9 @@ and are live on `lore.kernel.org`:
 |---|---|---|
 | `0001-HID-recognize-Win8-PTPHQA-certification-blob-on-Digitizers-page.patch`<br>`0002-selftests-hid-add-test-for-Win8-PTP-with-0x000d00c5-PTPHQA.patch` | `hid/for-next` (`linux-input`) | <https://lore.kernel.org/r/20261224-hid-win8-ptphqa-digitizer-page-v1-0-7b188e5f0fb5@how.dk> |
 | `0003-ACPI-thermal-Skip-NVIDIA-N1x-power-telemetry-zones.patch` | `linux-pm` (`linux-acpi`) | <https://lore.kernel.org/r/20261224-acpi-thermal-skip-n1x-power-zones-v1-1-429fdfd2159b@how.dk> |
-| `platform/x86: ideapad-laptop: Drop unused SERIO_I8042 dependency` (`linux-7.5`) | `pdx86/for-next` | <https://lore.kernel.org/r/20261227-ideapad-drop-serio-i8042-v1-1-b8424207e52c@how.dk> |
+| `platform/x86: ideapad-laptop: Drop unused SERIO_I8042 dependency` (`linux-7.5`, `v2` w/ `Reviewed-by: Rong Zhang`) | `pdx86/for-next` | <https://lore.kernel.org/r/20261227-ideapad-drop-serio-i8042-v2-1-9cd5ff1b7ad9@how.dk> |
 | `arm64: hibernate: clean and invalidate pages to PoC across snapshot and restore` (`linux-7.5`) | `arm64` / `linux-pm` | <https://lore.kernel.org/r/20261227-arm64-hibernate-poc-v1-1-244055d0b6b0@how.dk> |
-| `platform/lenovo: Enable ARM64 builds and Lenovo Yoga Pro 9 15N1X11 (83SR)` (6-patch series: `drivers/platform/lenovo/` move, `IDEA4003` VPC, `wmi-other` deconfliction & `83SR` read-only fan DMI quirk, `wmi-gamezone` `SMARTFAN_SUP=0`, `ideapad-laptop` `83SR` WMI kbd-backlight OSD) | `pdx86/for-next` | <https://lore.kernel.org/r/20261227-lenovo-arm64-83sr-v1-0-8e873b6646fc@how.dk> |
+| `platform/lenovo: Enable ARM64 builds and Lenovo Yoga Pro 9 15N1X11 (83SR)` (6-patch series `v1`; `v2` awaiting David Cemin's `drivers/platform/lenovo/` move & Rong Zhang's `lenovo-wmi-other` fan series in `pdx86/for-next` before rebasing) | `pdx86/for-next` | <https://lore.kernel.org/r/20261227-lenovo-arm64-83sr-v1-0-8e873b6646fc@how.dk> |
 
 Once merged into a mainline release we rebase onto, these files are deleted directly.
 
