@@ -1,0 +1,1330 @@
+From: Peter Favrholdt <linux@how.dk>
+Subject: [PATCH] nvidia-modeset, nvidia-drm, nvidia: enable eDP 1.5 Panel Replay on internal panels
+
+Enable opt-in VESA eDP 1.5 Panel Replay with AUX-less ALPM link sleep
+(nvidia-modeset module parameter enable_panel_replay=1) on internal eDP
+panels for Blackwell NVDisplay (NVCA7D / DISPv0502+), building on
+NVIDIA/open-gpu-kernel-modules PR #1720 with hardware-verified fixes
+developed and tested on NVIDIA N1X (GB10/GB20B, Lenovo Yoga Pro 9 15N1X11
+with EDO3315 2560x1600@165Hz eDP 1.5 OLED panel):
+
+1. Two-stage full-frame RFB capture (SU=0) with 80 ms idle hysteresis:
+   - During active flips, hardware cursor motion/image changes (NVCA7A),
+     and DRM fbdev console updates, keep native _RUN_MODE_CONTINUOUS
+     scanout with PR_State=0 and SELECTIVE_UPDATE=DISABLE.
+   - Stage 1 (+80 ms idle): transmit Rev 07h Colorimetry+PR VSC SDP with
+     PR_State=1 (SU=0) while keeping continuous scanout and main link
+     awake for 45 ms so the panel captures a complete full-resolution
+     composited frame (including hardware cursor) into its RFB.
+   - Stage 2 (+125 ms idle): stall scanout (_ONE_SHOT_SELF_REFRESH) and
+     enter AUX-less ALPM link sleep (HEAD_SET_DPM_CONTROL) only after
+     DPCD 0x2022 confirms PanelReplay_DisplayFromRfb.
+2. Hardware-synchronized ALPM/PR teardown before disable, DPMS-off, and
+   modesets: wake the head to continuous scanout with Rev 07h PR_State=0,
+   poll DPCD 0x2022..0x2024 until the sink exits DisplayFromRfb back to
+   Inactive (PR_State=0), then clear DPCD 0x1B0 (Panel Replay) before
+   DPCD 0x116 (ALPM) and restore standard Rev 05h Colorimetry VSC SDP.
+3. Hook .dirty = drm_atomic_helper_dirtyfb in nvidia-drm-fb.c so DRM
+   fbdev text console (fbcon) damage wakes and flips stalled heads.
+4. Allow eDP 1.5 Panel Replay on non-FEC eDP panels (fecCap=0), propagate
+   bFECEnable into lowestSelected on FEC-capable internal panels, and
+   teach OpenRM's VBlank watchdog (kheadIsSelfRefreshActive_v05_02) to
+   skip Xid 16 timeouts while a head is armed in _ONE_SHOT_SELF_REFRESH.
+
+Link: https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1720
+Co-developed-by: Kyle Petryszak <6314611+ProjectInitiative@users.noreply.github.com>
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/kernel-open/nvidia-drm/nvidia-drm-fb.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/kernel-open/nvidia-drm/nvidia-drm-fb.c
+--- a/kernel-open/nvidia-drm/nvidia-drm-fb.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-fb.c
+@@ -33,6 +33,7 @@
+ #include "nv_drm_common_ioctl.h"
+ 
+ #include <drm/drm_crtc_helper.h>
++#include <drm/drm_damage_helper.h>
+ 
+ static void __nv_drm_framebuffer_free(struct nv_drm_framebuffer *nv_fb)
+ {
+@@ -82,6 +83,7 @@
+ static struct drm_framebuffer_funcs nv_framebuffer_funcs = {
+     .destroy       = nv_drm_framebuffer_destroy,
+     .create_handle = nv_drm_framebuffer_create_handle,
++    .dirty         = drm_atomic_helper_dirtyfb,
+ };
+ 
+ static struct nv_drm_framebuffer *nv_drm_framebuffer_alloc(
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/kernel-open/nvidia-modeset/nvidia-modeset-linux.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+@@ -132,6 +132,11 @@
+ static bool enhanced_pcon_support = false;
+ module_param_named(enhanced_pcon_support, enhanced_pcon_support, bool, 0444);
+ 
++MODULE_PARM_DESC(enable_panel_replay,
++                 "Enable eDP Panel Replay on internal panels");
++static bool enable_panel_replay = false;
++module_param_named(enable_panel_replay, enable_panel_replay, bool, 0644);
++
+ /* Fail allocating the RM core channel for NVKMS using the i-th method (see
+  * FailAllocCoreChannelMethod). Failures not using the i-th method are ignored. */
+ MODULE_PARM_DESC(fail_alloc_core_channel, "Control testing for hardware core channel allocation failure");
+@@ -297,6 +302,11 @@
+     return debug != 0;
+ }
+ 
++NvBool nvkms_enable_panel_replay(void)
++{
++    return enable_panel_replay;
++}
++
+ NvBool nvkms_kernel_supports_syncpts(void)
+ {
+ /*
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+@@ -130,6 +130,7 @@
+ NvBool nvkms_enable_overlay_layers(void);
+ NvBool nvkms_opportunistic_flip_sync(void);
+ NvBool nvkms_debug_logging(void);
++NvBool nvkms_enable_panel_replay(void);
+ void nvkms_extcon_report_hdmi(NvBool state);
+ void nvkms_extcon_report_hdmi_audio(NvBool state);
+ 
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/common/displayport/inc/dp_connector.h /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/common/displayport/inc/dp_connector.h
+--- a/src/common/displayport/inc/dp_connector.h
++++ b/src/common/displayport/inc/dp_connector.h
+@@ -347,6 +347,7 @@
+         virtual bool getPanelReplayConfig(panelReplayConfig *pPrcfg) = 0;
+         virtual bool isPanelReplaySupported() = 0;
+         virtual bool getPanelReplayStatus(PanelReplayStatus *pPrStatus) = 0;
++        virtual bool getFECSupport() = 0;
+         virtual bool getDeviceSpecificData(NvU8 *oui, NvU8 *deviceIdString,
+                                            NvU8 *hwRevision, NvU8 *swMajorRevision,
+                                            NvU8 *swMinorRevision) = 0;
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/common/displayport/src/dp_connectorimpl2x.cpp /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/common/displayport/src/dp_connectorimpl2x.cpp
+--- a/src/common/displayport/src/dp_connectorimpl2x.cpp
++++ b/src/common/displayport/src/dp_connectorimpl2x.cpp
+@@ -36,6 +36,8 @@
+ #include "ctrl/ctrl0073/ctrl0073dp.h"
+ #include "dp_printf.h"
+ 
++extern "C" NvBool nvkms_enable_panel_replay(void);
++
+ 
+ #define LOGICAL_LANES          4U
+ #define EFF_BPP_NON_DSC_SCALER 256U
+@@ -840,8 +842,10 @@
+         DeviceImpl * nativeDev = findDeviceInList(Address());
+         if (main->isEDP() && nativeDev)
+         {
+-            // eDP can support DSC with and without FEC
+-            bEnableFEC = bEnableDsc && nativeDev->getFECSupport();
++            bool bWantPrFec = nvkms_enable_panel_replay() &&
++                              nativeDev->isPanelReplaySupported();
++            // eDP can support DSC and eDP 1.5 Panel Replay with or without FEC
++            bEnableFEC = (bEnableDsc || bWantPrFec) && nativeDev->getFECSupport();
+         }
+         else
+         {
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/common/displayport/src/dp_connectorimpl.cpp /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/common/displayport/src/dp_connectorimpl.cpp
+--- a/src/common/displayport/src/dp_connectorimpl.cpp
++++ b/src/common/displayport/src/dp_connectorimpl.cpp
+@@ -44,6 +44,8 @@
+ 
+ #include "dp_qse.h"
+ 
++extern "C" NvBool nvkms_enable_panel_replay(void);
++
+ #include "dp_auxbus.h"
+ #include "dpringbuffertypes.h"
+ 
+@@ -1549,7 +1551,11 @@
+ {
+     bool bResult;
+     NvU32 numNonDscStreams;
+-    bool bEnableFEC = false;
++    DeviceImpl * nativeDev = this->findDeviceInList(Address());
++    bool bEnableFEC = (this->main->isEDP() && nativeDev &&
++                       nvkms_enable_panel_replay() &&
++                       nativeDev->isPanelReplaySupported() &&
++                       nativeDev->getFECSupport());
+ 
+ reRunCompoundQuery:
+     bResult = true;
+@@ -4187,17 +4193,21 @@
+ 
+ bool ConnectorImpl::needToEnableFEC(const DpPreModesetParams &params)
+ {
++    DeviceImpl * nativeDev = this->findDeviceInList(Address());
++    bool bWantPrFec = (this->main->isEDP() && nativeDev &&
++                       nvkms_enable_panel_replay() &&
++                       nativeDev->isPanelReplaySupported());
++
+     for (NvU32 i = 0; i < NV_MAX_HEADS; i++)
+     {
+         if ((params.headMask & NVBIT(i)) == 0x0)
+             continue;
+ 
+         if ((params.head[i].pTarget == NULL) ||
+-            !params.head[i].pModesetParams->modesetInfo.bEnableDsc)
++            (!params.head[i].pModesetParams->modesetInfo.bEnableDsc && !bWantPrFec))
+             continue;
+ 
+-        // eDP can support DSC with and without FEC
+-        DeviceImpl * nativeDev = this->findDeviceInList(Address());
++        // eDP can support DSC / Panel Replay with FEC
+         if (this->main->isEDP() && nativeDev)
+             return nativeDev->getFECSupport();
+         else
+@@ -4330,8 +4340,10 @@
+         DeviceImpl * nativeDev = findDeviceInList(Address());
+         if (main->isEDP() && nativeDev)
+         {
+-            // eDP can support DSC with and without FEC
+-            bEnableFEC = bEnableDsc && nativeDev->getFECSupport();
++            bool bWantPrFec = nvkms_enable_panel_replay() &&
++                              nativeDev->isPanelReplaySupported();
++            // eDP can support DSC and eDP 1.5 Panel Replay with or without FEC
++            bEnableFEC = (bEnableDsc || bWantPrFec) && nativeDev->getFECSupport();
+         }
+         else
+         {
+@@ -6723,6 +6735,10 @@
+                 getValidLowestLinkConfig(lConfig, lowestSelected, groupAttached->lastModesetInfo);
+             }
+         }
++        else if (groupAttached)
++        {
++            lowestSelected.enableFEC(this->bFECEnable);
++        }
+ 
+         if (lowestSelected.isValid())
+         {
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia/src/kernel/gpu/disp/head/arch/v05/kernel_head_0502.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia/src/kernel/gpu/disp/head/arch/v05/kernel_head_0502.c
+--- a/src/nvidia/src/kernel/gpu/disp/head/arch/v05/kernel_head_0502.c
++++ b/src/nvidia/src/kernel/gpu/disp/head/arch/v05/kernel_head_0502.c
+@@ -22,7 +22,40 @@
+  */
+ 
+ #include "gpu/disp/head/kernel_head.h"
++#include "published/disp/v03_00/dev_disp.h"
+ #include "published/disp/v05_02/dev_disp.h"
++#include "class/clca7d.h"
++
++NvBool kheadIsSelfRefreshActive_v05_02(OBJGPU *pGpu, KernelHead *pKernelHead);
++
++NvBool kheadIsSelfRefreshActive_v05_02
++(
++    OBJGPU *pGpu,
++    KernelHead *pKernelHead
++)
++{
++    NvU32 chnStatus;
++    NvU32 dispRate;
++
++    if (pKernelHead->__kheadReadVblankIntrEnable__ !=
++        &kheadReadVblankIntrEnable_KERNEL_v05_02)
++    {
++        return NV_FALSE;
++    }
++
++    chnStatus = GPU_REG_RD32(pGpu, NV_PDISP_FE_CHNSTATUS_CORE);
++    if (!FLD_TEST_DRF(_PDISP, _FE_CHNSTATUS_CORE, _STATE, _IDLE, chnStatus))
++    {
++        return NV_FALSE;
++    }
++
++    dispRate = GPU_REG_RD32(pGpu,
++        NV_UDISP_FE_CHN_ARMED_BASEADR_CORE +
++        NVCA7D_HEAD_SET_DISPLAY_RATE(pKernelHead->PublicId));
++
++    return FLD_TEST_DRF(CA7D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE,
++                        _ONE_SHOT_SELF_REFRESH, dispRate);
++}
+ 
+ NvBool kheadReadVblankIntrEnable_KERNEL_v05_02
+ (
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia/src/kernel/gpu/gr/kernel_watchdog_callback.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia/src/kernel/gpu/gr/kernel_watchdog_callback.c
+--- a/src/nvidia/src/kernel/gpu/gr/kernel_watchdog_callback.c
++++ b/src/nvidia/src/kernel/gpu/gr/kernel_watchdog_callback.c
+@@ -38,6 +38,8 @@
+ 
+ #include "nverror.h"
+ 
++NvBool kheadIsSelfRefreshActive_v05_02(OBJGPU *pGpu, KernelHead *pKernelHead);
++
+ 
+ // Seconds before watchdog tries to reset itself
+ #define WATCHDOG_RESET_SECONDS 4
+@@ -419,6 +421,18 @@
+             continue;
+         }
+ 
++        //
++        // Heads armed in _RUN_MODE_ONE_SHOT_SELF_REFRESH (eDP PSR1 / Panel
++        // Replay on NVCA7D+) stall raster scanout while the panel displays
++        // from its remote frame buffer, so VBlank counters intentionally do
++        // not advance during idle self-refresh.
++        //
++        if (kheadIsSelfRefreshActive_v05_02(pGpu, pKernelHead))
++        {
++            pWatchdogState->vblankFailureCount[head] = 0;
++            continue;
++        }
++
+         //
+         // Sliding windows -- we expect some failures around mode switches
+         // since vblank and watchdog are async to each other. This will
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/include/dp/nvdp-connector.h /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/include/dp/nvdp-connector.h
+--- a/src/nvidia-modeset/include/dp/nvdp-connector.h
++++ b/src/nvidia-modeset/include/dp/nvdp-connector.h
+@@ -73,6 +73,14 @@
+ void nvDPPostSetMode(NVDPLibConnectorPtr pDpLibConnector,
+                      const NVEvoModesetUpdateState *pModesetUpdateState);
+ 
++void nvDPEnablePanelReplay(NVDPLibConnectorPtr pDpLibConnector);
++void nvDPDisablePanelReplay(NVDPLibConnectorPtr pDpLibConnector);
++void nvDPWaitForPanelReplayExit(NVDPLibConnectorPtr pDpLibConnector,
++                                NvU64 timeoutUsec);
++NvBool nvDPIsPanelReplaySupported(NVDPLibConnectorPtr pDpLibConnector);
++NvBool nvDPIsPanelReplayInRfbMode(NVDPLibConnectorPtr pDpLibConnector);
++NvBool nvDPIsAuxLessAlpmSupported(NVDPLibConnectorPtr pDpLibConnector);
++
+ void nvDPPause(NVDPLibConnectorPtr pNVDpLibConnector);
+ 
+ NvBool nvDPResume(NVDPLibConnectorPtr pNVDpLibConnector, NvBool plugged);
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/include/nvkms-evo.h /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/include/nvkms-evo.h
+--- a/src/nvidia-modeset/include/nvkms-evo.h
++++ b/src/nvidia-modeset/include/nvkms-evo.h
+@@ -70,6 +70,15 @@
+                       const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
+                       const NVDpyAttributeColor *pDpyColor,
+                       NVEvoUpdateState *updateState);
++void nvEvoConfigureHeadSelfRefreshCA(NVDispEvoPtr pDispEvo,
++                                     const NvU32 head,
++                                     NvBool enable,
++                                     NVEvoUpdateState *pUpdateState);
++void nvEvoDisableSelfRefresh(NVDispEvoPtr pDispEvo);
++void nvEvoReenableSelfRefresh(NVDispEvoPtr pDispEvo);
++void nvEvoScheduleSelfRefreshIdle(NVDispEvoPtr pDispEvo);
++void nvEvoNotifySelfRefreshActivity(NVDispEvoPtr pDispEvo,
++                                    NVEvoUpdateState *pExistingUpdateState);
+ 
+ void nvInitScalingUsageBounds(const NVDevEvoRec *pDevEvo,
+                               struct NvKmsScalingUsageBounds *pScaling);
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/include/nvkms-types.h /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/include/nvkms-types.h
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -1898,6 +1898,10 @@
+ 
+     NvBool postcompColorPassthrough : 1;
+ 
++    NvBool selfRefreshActive        : 1;
++    NvBool selfRefreshPaused        : 1;
++    NvBool selfRefreshCapturing     : 1;
++
+     struct {
+         NVT_COLOR_FORMAT colorFormat;
+         NVT_COLORIMETRY colorimetry;
+@@ -2146,6 +2150,12 @@
+         nvkms_timer_handle_t *unstallTimer;
+     } vrr;
+ 
++    struct {
++        nvkms_timer_handle_t *idleTimer;
++        NvU64 lastActivityUsec;
++        NvU8 captureRetries;
++    } selfRefresh;
++
+     NVFrameLockEvoPtr pFrameLockEvo;
+     struct {
+         NVDpyId       server;
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+--- a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
++++ b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+@@ -130,6 +130,7 @@
+ NvBool nvkms_enable_overlay_layers(void);
+ NvBool nvkms_opportunistic_flip_sync(void);
+ NvBool nvkms_debug_logging(void);
++NvBool nvkms_enable_panel_replay(void);
+ void nvkms_extcon_report_hdmi(NvBool state);
+ void nvkms_extcon_report_hdmi_audio(NvBool state);
+ 
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/dp/nvdp-connector.cpp /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/dp/nvdp-connector.cpp
+--- a/src/nvidia-modeset/src/dp/nvdp-connector.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-connector.cpp
+@@ -846,6 +846,144 @@
+     pDpLibConnector->headMask &= ~NVBIT(head);
+ }
+ 
++static void nvDPLogPanelReplayStatus(NVDPLibConnectorPtr pDpLibConnector,
++                                     const char *tag)
++{
++    const NVConnectorEvoRec *pConnectorEvo;
++    const NVDispEvoRec *pDispEvo;
++    DisplayPort::Connector *connector;
++
++    if (!nvkms_debug_logging() || pDpLibConnector == NULL) {
++        return;
++    }
++    pConnectorEvo = pDpLibConnector->pConnectorEvo;
++    if (!nvConnectorIsInternal(pConnectorEvo)) {
++        return;
++    }
++    pDispEvo = pConnectorEvo->pDispEvo;
++    connector = pDpLibConnector->connector;
++    if (connector == NULL) {
++        return;
++    }
++
++    for (DisplayPort::Device *dev = NULL;
++         (dev = connector->enumDevices(dev)) != NULL; ) {
++        if (!dev->isPanelReplaySupported()) {
++            continue;
++        }
++        panelReplaySinkDebugInfo prDbg = { };
++        PanelReplayStatus prSt = { };
++        AlpmStatus alpmSt = { };
++
++        (void)dev->getPanelReplayStatus(&prSt);
++        (void)connector->readPrSinkDebugInfo(&prDbg);
++        (void)dev->getAlpmStatus(&alpmSt);
++
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "DP[%s]: PR(st=%u/%u err[crc=%u rfb=%u vsc=%u asMiss=%u] lastVsc[pr=%u su=%u]) "
++                     "ALPM(to=%u sleep=%u)",
++                     tag ? tag : "pr",
++                     (unsigned)prSt.prState, (unsigned)prDbg.sinkPrStatus,
++                     (unsigned)prDbg.activeFrameCrcError, (unsigned)prDbg.rfbStorageError,
++                     (unsigned)prDbg.vscSdpUncorrectableError, (unsigned)prDbg.adaptiveSyncSdpMissing,
++                     (unsigned)prDbg.currentPrState, (unsigned)prDbg.suCoordinatesValid,
++                     (unsigned)alpmSt.bAuxlessAlpmLockTimeout,
++                     (unsigned)alpmSt.bAuxlessAlpmPhySleepDetected);
++    }
++}
++
++static void nvDPConfigurePanelReplay(NVDPLibConnectorPtr pDpLibConnector,
++                                     NvBool enable)
++{
++    const NVConnectorEvoRec *pConnectorEvo;
++    const NVDispEvoRec *pDispEvo;
++    DisplayPort::Connector *connector;
++
++    if (pDpLibConnector == NULL) {
++        return;
++    }
++    pConnectorEvo = pDpLibConnector->pConnectorEvo;
++    if (!nvConnectorIsInternal(pConnectorEvo)) {
++        return;
++    }
++    pDispEvo = pConnectorEvo->pDispEvo;
++    connector = pDpLibConnector->connector;
++    if (connector == NULL) {
++        return;
++    }
++
++    for (DisplayPort::Device *dev = NULL;
++         (dev = connector->enumDevices(dev)) != NULL; ) {
++        if (!(enable ? nvkms_enable_panel_replay() : TRUE) ||
++            !dev->isPanelReplaySupported()) {
++            continue;
++        }
++
++        panelReplayConfig prcfg = { };
++        panelReplayConfig curPrcfg = { };
++        const bool wasEnabled = !enable &&
++                                dev->getPanelReplayConfig(&curPrcfg) &&
++                                curPrcfg.enablePanelReplay;
++        DisplayPort::LinkConfiguration linkConfig =
++            connector->getActiveLinkConfig();
++        const bool fecSupported = dev->getFECSupport();
++
++        if (enable && fecSupported && !linkConfig.bEnableFEC) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
++                         "DP: Panel Replay requires FEC on FEC-capable eDP; not enabling");
++            continue;
++        }
++        if (!enable && !wasEnabled) {
++            continue;
++        }
++
++        if (!enable) {
++            nvDPLogPanelReplayStatus(pDpLibConnector, "pr-disable");
++        } else {
++            dev->getAlpmCaps();
++            prcfg.enablePanelReplay = true;
++            prcfg.bHpdOnSdpUncorrectableError = true;
++            prcfg.bHpdOnRfbStorageErrors = true;
++            prcfg.bEnableSelectiveUpdate = false;
++
++            dev->setIgnoreMSAEnable(false);
++            (void)dev->enableAdaptiveSyncSdp(NV_FALSE);
++
++            if (dev->isAuxLessAlpmSupported()) {
++                AlpmConfig alpmOn = { };
++                alpmOn.bEnableAlpm = NV_TRUE;
++                alpmOn.bHpdOnAlpmLockError = NV_TRUE;
++                alpmOn.bSelectedAlpmMode = NV_TRUE;
++                alpmOn.bAcdsPeriodDuration = NV_TRUE;
++                (void)dev->setAlpmConfig(alpmOn);
++            }
++        }
++
++        if (dev->setPanelReplayConfig(prcfg)) {
++            if (enable) {
++                nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                             "DP: enabled Panel Replay on internal panel (AUX-less ALPM=%d)",
++                             dev->isAuxLessAlpmSupported() ? 1 : 0);
++            } else {
++                nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                             "DP: disabled Panel Replay on internal panel");
++            }
++        } else {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
++                         "DP: failed to %s Panel Replay",
++                         enable ? "enable" : "disable");
++        }
++
++        if (!enable) {
++            if (dev->isAuxLessAlpmSupported()) {
++                AlpmConfig alpmOff = { };
++                (void)dev->setAlpmConfig(alpmOff);
++            }
++            (void)dev->enableAdaptiveSyncSdp(NV_FALSE);
++        }
++    }
++}
++
+ /*
+  * Handles DP stream programming requires to be done before committing MODESET
+  * update. The function should be called for each of affected(change in
+@@ -883,6 +1021,142 @@
+     }
+ 
+     connector->dpPreModeset(preModesetParams);
++
++    if ((oldHeadMask & ~newHeadMask) != 0x0) {
++        nvDPConfigurePanelReplay(pDpLibConnector, FALSE);
++    }
++}
++
++void nvDPEnablePanelReplay(NVDPLibConnectorPtr pDpLibConnector)
++{
++    nvDPConfigurePanelReplay(pDpLibConnector, TRUE);
++}
++
++void nvDPDisablePanelReplay(NVDPLibConnectorPtr pDpLibConnector)
++{
++    nvDPConfigurePanelReplay(pDpLibConnector, FALSE);
++}
++
++void nvDPWaitForPanelReplayExit(NVDPLibConnectorPtr pDpLibConnector,
++                                NvU64 timeoutUsec)
++{
++    DisplayPort::Connector *connector;
++    const NvU64 stepUsec = 2000ULL;
++
++    if (pDpLibConnector == NULL) {
++        return;
++    }
++    connector = pDpLibConnector->connector;
++    if (connector == NULL) {
++        return;
++    }
++
++    for (DisplayPort::Device *dev = NULL;
++         (dev = connector->enumDevices(dev)) != NULL; ) {
++        NvU64 waitedUsec = 0ULL;
++
++        if (!dev->isPanelReplaySupported()) {
++            continue;
++        }
++        while (TRUE) {
++            PanelReplayStatus prSt = { };
++            panelReplaySinkDebugInfo prDbg = { };
++            const bool okPr = dev->getPanelReplayStatus(&prSt);
++            (void)connector->readPrSinkDebugInfo(&prDbg);
++
++            /*
++             * Once the sink confirms prState == Inactive (0) and its last
++             * received VSC SDP has PR_State == 0, the AUX-less ALPM link has
++             * woken and the TCON has switched back from RFB to live stream.
++             */
++            if (okPr &&
++                prSt.prState == PanelReplay_Inactive &&
++                prDbg.sinkPrStatus == 0 &&
++                prDbg.currentPrState == 0) {
++                break;
++            }
++            if (waitedUsec >= timeoutUsec) {
++                break;
++            }
++            nvkms_usleep(stepUsec);
++            waitedUsec += stepUsec;
++        }
++    }
++}
++
++NvBool nvDPIsPanelReplaySupported(NVDPLibConnectorPtr pDpLibConnector)
++{
++    const NVConnectorEvoRec *pConnectorEvo;
++    DisplayPort::Connector *connector;
++
++    if (pDpLibConnector == NULL) {
++        return FALSE;
++    }
++    pConnectorEvo = pDpLibConnector->pConnectorEvo;
++    if (!nvConnectorIsInternal(pConnectorEvo)) {
++        return FALSE;
++    }
++    connector = pDpLibConnector->connector;
++    if (connector == NULL) {
++        return FALSE;
++    }
++    for (DisplayPort::Device *dev = NULL;
++         (dev = connector->enumDevices(dev)) != NULL; ) {
++        if (dev->isPanelReplaySupported()) {
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++NvBool nvDPIsPanelReplayInRfbMode(NVDPLibConnectorPtr pDpLibConnector)
++{
++    DisplayPort::Connector *connector;
++
++    if (pDpLibConnector == NULL) {
++        return FALSE;
++    }
++    connector = pDpLibConnector->connector;
++    if (connector == NULL) {
++        return FALSE;
++    }
++    for (DisplayPort::Device *dev = NULL;
++         (dev = connector->enumDevices(dev)) != NULL; ) {
++        if (dev->isPanelReplaySupported()) {
++            PanelReplayStatus prSt = { };
++            if (dev->getPanelReplayStatus(&prSt) &&
++                prSt.prState == PanelReplay_DisplayFromRfb) {
++                nvDPLogPanelReplayStatus(pDpLibConnector, "pr-rfb");
++                return TRUE;
++            }
++        }
++    }
++    return FALSE;
++}
++
++NvBool nvDPIsAuxLessAlpmSupported(NVDPLibConnectorPtr pDpLibConnector)
++{
++    const NVConnectorEvoRec *pConnectorEvo;
++    DisplayPort::Connector *connector;
++
++    if (pDpLibConnector == NULL) {
++        return FALSE;
++    }
++    pConnectorEvo = pDpLibConnector->pConnectorEvo;
++    if (!nvConnectorIsInternal(pConnectorEvo)) {
++        return FALSE;
++    }
++    connector = pDpLibConnector->connector;
++    if (connector == NULL) {
++        return FALSE;
++    }
++    for (DisplayPort::Device *dev = NULL;
++         (dev = connector->enumDevices(dev)) != NULL; ) {
++        if (dev->isPanelReplaySupported() && dev->isAuxLessAlpmSupported()) {
++            return TRUE;
++        }
++    }
++    return FALSE;
+ }
+ 
+ /*
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/dp/nvdp-device.cpp /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/dp/nvdp-device.cpp
+--- a/src/nvidia-modeset/src/dp/nvdp-device.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-device.cpp
+@@ -22,10 +22,12 @@
+  */
+ 
+ #include "dp/nvdp-device.h"
++#include "dp/nvdp-connector.h"
+ #include "nvdp-connector-event-sink.hpp"
+ #include "dp/nvdp-connector-event-sink.h"
+ 
+ #include "nvkms-types.h"
++#include "nvkms-evo.h"
+ #include "nvkms-rm.h"
+ #include "nvkms-dpy.h"
+ 
+@@ -44,6 +46,9 @@
+ 
+     DisplayPort::Device *device = pDpyEvo->dp.pDpLibDevice->device;
+ 
++    if (!on) {
++        nvEvoDisableSelfRefresh(pDispEvo);
++    }
+     nvRMSyncEvoChannel(pDevEvo, pDevEvo->core, __LINE__);
+     device->setPanelPowerParams(on, on);
+ 
+@@ -69,6 +74,10 @@
+             }
+         }
+     }
++
++    if (on && pDpyEvo->pConnectorEvo->pDpLibConnector != NULL) {
++        nvEvoScheduleSelfRefreshIdle(pDispEvo);
++    }
+ }
+ 
+ unsigned int nvDPGetEDIDSize(const NVDpyEvoRec *pDpyEvo)
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-cursor.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-cursor.c
+--- a/src/nvidia-modeset/src/nvkms-cursor.c
++++ b/src/nvidia-modeset/src/nvkms-cursor.c
+@@ -158,9 +158,12 @@
+     }
+ 
+     if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
++        nvEvoNotifySelfRefreshActivity(pDispEvo, &updateState);
+         nvEvoUpdateAndKickOff(pDispEvo, FALSE, &updateState,
+                               TRUE /* releaseElv */);
+         changed = TRUE;
++    } else {
++        nvEvoNotifySelfRefreshActivity(pDispEvo, NULL);
+     }
+ 
+     /*
+@@ -312,6 +315,8 @@
+ 
+         firstHead = NV_FALSE;
+     }
++
++    nvEvoNotifySelfRefreshActivity(pDispEvo, NULL);
+ }
+ 
+ // Allocate and map cursor position PIO channels
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-evo4.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-evo4.c
+--- a/src/nvidia-modeset/src/nvkms-evo4.c
++++ b/src/nvidia-modeset/src/nvkms-evo4.c
+@@ -37,6 +37,7 @@
+ #include "nvkms-prealloc.h"
+ #include "nv-float.h"
+ #include "nvkms-dpy.h"
++#include "dp/nvdp-connector.h"
+ #include "nvkms-vrr.h"
+ #include "nvkms-sync.h"
+ #include <class/clc37dcrcnotif.h> // NVC37D_NOTIFIER_CRC
+@@ -2668,6 +2669,77 @@
+     }
+ }
+ 
++void nvEvoConfigureHeadSelfRefreshCA(NVDispEvoPtr pDispEvo,
++                                     const NvU32 head,
++                                     NvBool enable,
++                                     NVEvoUpdateState *pUpdateState)
++{
++    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
++    NVEvoChannelPtr pChannel = pDevEvo->core;
++    const NVConnectorEvoRec *pConn = pDispEvo->headState[head].pConnectorEvo;
++    NVDPLibConnectorPtr pDpLibConnector =
++        (pConn != NULL) ? pConn->pDpLibConnector : NULL;
++    NvU32 vscCtrl;
++    NvU32 dpmCtrl = DRF_DEF(CA7D, _HEAD_SET_DPM_CONTROL, _ENABLE, _DISABLE);
++
++    nvUpdateUpdateState(pDevEvo, pUpdateState, pChannel);
++
++    if (enable &&
++        (pDispEvo->headState[head].selfRefreshPaused ||
++         pDispEvo->headState[head].selfRefreshCapturing)) {
++        nvDmaSetStartEvoMethod(pChannel,
++            NVCA7D_HEAD_SET_DISPLAY_RATE(head), 1);
++        nvDmaSetEvoMethodData(pChannel,
++            DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE, _CONTINUOUS) |
++            DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _MIN_REFRESH, _DISABLE));
++        vscCtrl =
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _ENABLE, _ENABLE) |
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _LOCATION, _VSYNC) |
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _MODE, _PANEL_REPLAY) |
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _SELF_REFRESH, _ENABLE);
++        pDispEvo->headState[head].selfRefreshActive = TRUE;
++    } else if (enable) {
++        nvDmaSetStartEvoMethod(pChannel,
++            NVCA7D_HEAD_SET_DISPLAY_RATE(head), 1);
++        nvDmaSetEvoMethodData(pChannel,
++            DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE,
++                    _ONE_SHOT_SELF_REFRESH));
++        vscCtrl =
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _ENABLE, _ENABLE) |
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _LOCATION, _VSYNC) |
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _MODE, _PANEL_REPLAY) |
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _SELF_REFRESH, _ENABLE);
++        if (nvDPIsAuxLessAlpmSupported(pDpLibConnector)) {
++            dpmCtrl = DRF_DEF(CA7D, _HEAD_SET_DPM_CONTROL, _ENABLE, _ENABLE) |
++                      DRF_DEF(CA7D, _HEAD_SET_DPM_CONTROL, _ALPM, _ENABLE);
++        }
++        pDispEvo->headState[head].selfRefreshActive = TRUE;
++    } else {
++        nvDmaSetStartEvoMethod(pChannel,
++            NVCA7D_HEAD_SET_DISPLAY_RATE(head), 1);
++        nvDmaSetEvoMethodData(pChannel,
++            DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE, _CONTINUOUS) |
++            DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _MIN_REFRESH, _DISABLE));
++        vscCtrl =
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _ENABLE, _ENABLE) |
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _LOCATION, _VSYNC) |
++            DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _MODE, _PSR1);
++        pDispEvo->headState[head].selfRefreshActive = FALSE;
++        pDispEvo->headState[head].selfRefreshPaused = FALSE;
++        pDispEvo->headState[head].selfRefreshCapturing = FALSE;
++    }
++
++    nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_SELECTIVE_UPDATE(head), 1);
++    nvDmaSetEvoMethodData(pChannel,
++        DRF_DEF(CA7D, _HEAD_SET_SELECTIVE_UPDATE, _ENABLE, _DISABLE));
++
++    nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_DPM_CONTROL(head), 1);
++    nvDmaSetEvoMethodData(pChannel, dpmCtrl);
++
++    nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_VSC_SDP_CTRL(head), 1);
++    nvDmaSetEvoMethodData(pChannel, vscCtrl);
++}
++
+ static void EvoSetDpVscSdpCA(const NVDispEvoRec *pDispEvo,
+                              const NvU32 head,
+                              const DPSDP_DP_VSC_SDP_DESCRIPTOR *pVscSdp,
+@@ -2681,17 +2753,33 @@
+     nvUpdateUpdateState(pDevEvo, pUpdateState, pChannel);
+ 
+     if (pSdp == NULL) {
++        nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_DISPLAY_RATE(head), 1);
++        nvDmaSetEvoMethodData(pChannel,
++            DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE, _CONTINUOUS) |
++            DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _MIN_REFRESH, _DISABLE));
+         nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_VSC_SDP_CTRL(head), 1);
+         nvDmaSetEvoMethodData(pChannel,
+             DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _ENABLE, _DISABLE));
++        ((NVDispEvoPtr)pDispEvo)->headState[head].selfRefreshActive = FALSE;
++        ((NVDispEvoPtr)pDispEvo)->headState[head].selfRefreshPaused = FALSE;
++        ((NVDispEvoPtr)pDispEvo)->headState[head].selfRefreshCapturing = FALSE;
+         return;
+     }
+ 
+-    nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_VSC_SDP_CTRL(head), 1);
+-    nvDmaSetEvoMethodData(pChannel,
+-        (DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _ENABLE, _ENABLE) |
+-         DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _MODE, _PSR1) |
+-         DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _LOCATION, _VSYNC)));
++    {
++        const NVConnectorEvoRec *pConnectorEvo =
++            pDispEvo->headState[head].pConnectorEvo;
++        NVDPLibConnectorPtr pDpLibConnector =
++            (pConnectorEvo != NULL) ? pConnectorEvo->pDpLibConnector : NULL;
++        const NvBool usePr =
++            pDispEvo->headState[head].selfRefreshActive &&
++            nvDPIsPanelReplaySupported(pDpLibConnector);
++
++        nvEvoConfigureHeadSelfRefreshCA((NVDispEvoPtr)pDispEvo,
++                                        head,
++                                        usePr,
++                                        pUpdateState);
++    }
+ 
+     nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_VSC_SDP_HEADER(head), 1);
+     nvDmaSetEvoMethodData(pChannel,
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-evo.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-evo.c
+--- a/src/nvidia-modeset/src/nvkms-evo.c
++++ b/src/nvidia-modeset/src/nvkms-evo.c
+@@ -506,6 +506,12 @@
+     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+     int notifier = -1;
+ 
++    if (!nvkms_enable_panel_replay()) {
++        nvEvoDisableSelfRefresh(pDispEvo);
++    } else {
++        nvEvoNotifySelfRefreshActivity(pDispEvo, updateState);
++    }
++
+     if (nvEvoLUTNotifiersNeedCommit(pDispEvo)) {
+         notifier = nvEvoCommitLUTNotifiers(pDispEvo);
+     }
+@@ -520,6 +526,10 @@
+     } else {
+         pDevEvo->hal->Update(pDevEvo, updateState, TRUE /* releaseElv */);
+     }
++
++    if (nvkms_enable_panel_replay()) {
++        nvEvoScheduleSelfRefreshIdle(pDispEvo);
++    }
+ }
+ 
+ /*!
+@@ -998,8 +1008,22 @@
+ 
+     if (pTimings->protocol == NVKMS_PROTOCOL_SOR_DP_A ||
+         pTimings->protocol == NVKMS_PROTOCOL_SOR_DP_B) {
++        const NVConnectorEvoRec *pConnectorEvo = pHeadState->pConnectorEvo;
++        NVDPLibConnectorPtr pDpLibConnector =
++            (pConnectorEvo != NULL) ? pConnectorEvo->pDpLibConnector : NULL;
++        const NvBool usePr = pHeadState->selfRefreshActive &&
++                             nvDPIsPanelReplaySupported(pDpLibConnector);
+         DPSDP_DP_VSC_SDP_DESCRIPTOR sdp = { };
++
+         nvConstructDpVscSdp(pInfoFrame, pDpyColor, &sdp);
++        if (usePr) {
++            sdp.hb.revisionNumber = SDP_VSC_REVNUM_STEREO_PR_COLOR;
++            sdp.hb.numValidDataBytes = SDP_VSC_VALID_DATA_BYTES_PR_COLOR;
++            sdp.dataSize = SDP_VSC_VALID_DATA_BYTES_PR_COLOR;
++            sdp.db.psrState = pHeadState->selfRefreshPaused ? 0 : 1;
++            sdp.db.psrCrcValid = 0;
++            sdp.db.psrSuValid = 0;
++        }
+         pDevEvo->hal->SetDpVscSdp(pDispEvo, head, &sdp, updateState);
+     } else {
+         pDevEvo->hal->SetDpVscSdp(pDispEvo, head, NULL /* pVscSdp */,
+@@ -1007,6 +1031,357 @@
+     }
+ }
+ 
++#define NVKMS_SELF_REFRESH_IDLE_WAIT_USEC    80000ULL
++#define NVKMS_SELF_REFRESH_CAPTURE_WAIT_USEC 45000ULL
++
++static void SelfRefreshIdleTimerProc(void *dataPtr, NvU32 dataU32);
++
++static void ArmSelfRefreshTimer(NVDispEvoPtr pDispEvo, NvU64 delayUsec)
++{
++    if (pDispEvo->selfRefresh.idleTimer == NULL) {
++        pDispEvo->selfRefresh.idleTimer =
++            nvkms_alloc_timer(SelfRefreshIdleTimerProc, pDispEvo, 0, delayUsec);
++    }
++}
++
++static void SelfRefreshIdleTimerProc(void *dataPtr, NvU32 dataU32)
++{
++    NVDispEvoPtr pDispEvo = (NVDispEvoPtr)dataPtr;
++    const NvU64 now = nvkms_get_usec();
++
++    if (pDispEvo->selfRefresh.idleTimer != NULL) {
++        nvkms_free_timer(pDispEvo->selfRefresh.idleTimer);
++        pDispEvo->selfRefresh.idleTimer = NULL;
++    }
++
++    if (!nvkms_enable_panel_replay() ||
++        nvEvoIsConsoleActive(pDispEvo->pDevEvo)) {
++        return;
++    }
++
++    if ((now - pDispEvo->selfRefresh.lastActivityUsec) >=
++        NVKMS_SELF_REFRESH_IDLE_WAIT_USEC) {
++        nvEvoReenableSelfRefresh(pDispEvo);
++    } else {
++        ArmSelfRefreshTimer(pDispEvo, NVKMS_SELF_REFRESH_IDLE_WAIT_USEC);
++    }
++}
++
++void nvEvoScheduleSelfRefreshIdle(NVDispEvoPtr pDispEvo)
++{
++    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
++    NvBool needArm = FALSE;
++    NvU32 head;
++
++    if (pDevEvo->hal->SetDpVscSdp == NULL ||
++        !nvkms_enable_panel_replay() ||
++        nvEvoIsConsoleActive(pDevEvo)) {
++        return;
++    }
++
++    for (head = 0; head < pDevEvo->numHeads; head++) {
++        const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
++        NVDPLibConnectorPtr pDpLibConnector;
++        if (!nvHeadIsActive(pDispEvo, head)) {
++            continue;
++        }
++        pDpLibConnector = (pHeadState->pConnectorEvo != NULL) ?
++            pHeadState->pConnectorEvo->pDpLibConnector : NULL;
++        if (nvDPIsPanelReplaySupported(pDpLibConnector)) {
++            if (!pHeadState->selfRefreshActive ||
++                pHeadState->selfRefreshPaused ||
++                pHeadState->selfRefreshCapturing) {
++                needArm = TRUE;
++                break;
++            }
++        }
++    }
++
++    if (!needArm) {
++        return;
++    }
++
++    pDispEvo->selfRefresh.lastActivityUsec = nvkms_get_usec();
++    ArmSelfRefreshTimer(pDispEvo, NVKMS_SELF_REFRESH_IDLE_WAIT_USEC);
++}
++
++void nvEvoNotifySelfRefreshActivity(NVDispEvoPtr pDispEvo,
++                                    NVEvoUpdateState *pExistingUpdateState)
++{
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++    const NvU32 sd = pDispEvo->displayOwner;
++    const NvBool coreAlreadyDirty =
++        (pExistingUpdateState != NULL) &&
++        FLD_TEST_DRF64(_EVO, _CHANNEL_MASK, _CORE, _ENABLE,
++                       pExistingUpdateState->subdev[sd].channelMask);
++    NVEvoUpdateState localCoreState = { };
++    NVEvoUpdateState *pTargetState =
++        coreAlreadyDirty ? pExistingUpdateState : &localCoreState;
++    NvBool anyActive = FALSE;
++    NvBool anyUnpaused = FALSE;
++    NvU32 apiHead, head;
++
++    if (pDevEvo->hal->SetDpVscSdp == NULL) {
++        return;
++    }
++
++    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
++        const NVDispApiHeadStateEvoRec *pApiHeadState =
++            &pDispEvo->apiHeadState[apiHead];
++
++        FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
++            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
++
++            if (!nvHeadIsActive(pDispEvo, head) || !pHeadState->selfRefreshActive) {
++                continue;
++            }
++            anyActive = TRUE;
++
++            if (!pHeadState->selfRefreshPaused) {
++                const NvBool wasStalled = !pHeadState->selfRefreshCapturing;
++                pHeadState->selfRefreshPaused = TRUE;
++                pHeadState->selfRefreshCapturing = FALSE;
++
++                if (wasStalled) {
++                    NV0073_CTRL_SYSTEM_CLEAR_ELV_BLOCK_PARAMS elvParams = { };
++                    elvParams.displayId = pHeadState->activeRmId;
++                    (void)nvRmApiControl(nvEvoGlobal.clientHandle,
++                                         pDevEvo->displayCommonHandle,
++                                         NV0073_CTRL_CMD_SYSTEM_CLEAR_ELV_BLOCK,
++                                         &elvParams, sizeof(elvParams));
++                }
++
++                nvEvoSetDpVscSdp(pDispEvo, head,
++                                 &pApiHeadState->infoFrame,
++                                 &pApiHeadState->attributes.color,
++                                 pTargetState);
++                anyUnpaused = TRUE;
++            }
++        }
++    }
++
++    if (!anyActive && !nvkms_enable_panel_replay()) {
++        return;
++    }
++
++    pDispEvo->selfRefresh.lastActivityUsec = nvkms_get_usec();
++    pDispEvo->selfRefresh.captureRetries = 0;
++
++    if (anyUnpaused && !coreAlreadyDirty) {
++        pDevEvo->hal->Update(pDevEvo, &localCoreState, TRUE /* releaseElv */);
++    }
++
++    if (nvkms_enable_panel_replay()) {
++        ArmSelfRefreshTimer(pDispEvo, NVKMS_SELF_REFRESH_IDLE_WAIT_USEC);
++    }
++}
++
++void nvEvoDisableSelfRefresh(NVDispEvoPtr pDispEvo)
++{
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++    NVEvoUpdateState wakeState = { };
++    NVEvoUpdateState disableState = { };
++    NvU32 disabledHeadsMask = 0;
++    NvU32 needWakeKickoffMask = 0;
++    NvU32 apiHead, head;
++
++    if (pDispEvo->selfRefresh.idleTimer != NULL) {
++        nvkms_free_timer(pDispEvo->selfRefresh.idleTimer);
++        pDispEvo->selfRefresh.idleTimer = NULL;
++    }
++    pDispEvo->selfRefresh.captureRetries = 0;
++
++    if (pDevEvo->hal->SetDpVscSdp == NULL) {
++        return;
++    }
++
++    /*
++     * Step 1: While DPCD 0x1B0 / 0x116 are still enabled on the sink, wake
++     * any stalled/capturing head into selfRefreshPaused = TRUE (_CONTINUOUS
++     * scanout, DPM_CONTROL = DISABLE -> AUX-less ALPM LFPS link wake,
++     * MODE = PANEL_REPLAY, Rev 07h VSC SDP with PR_State = 0).
++     */
++    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
++        const NVDispApiHeadStateEvoRec *pApiHeadState =
++            &pDispEvo->apiHeadState[apiHead];
++
++        FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
++            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
++
++            if (!nvHeadIsActive(pDispEvo, head) || !pHeadState->selfRefreshActive) {
++                pHeadState->selfRefreshActive = FALSE;
++                pHeadState->selfRefreshPaused = FALSE;
++                pHeadState->selfRefreshCapturing = FALSE;
++                continue;
++            }
++
++            disabledHeadsMask |= NVBIT(head);
++            if (!pHeadState->selfRefreshPaused) {
++                NV0073_CTRL_SYSTEM_CLEAR_ELV_BLOCK_PARAMS elvParams = { };
++                elvParams.displayId = pHeadState->activeRmId;
++                (void)nvRmApiControl(nvEvoGlobal.clientHandle,
++                                     pDevEvo->displayCommonHandle,
++                                     NV0073_CTRL_CMD_SYSTEM_CLEAR_ELV_BLOCK,
++                                     &elvParams, sizeof(elvParams));
++                pHeadState->selfRefreshPaused = TRUE;
++                pHeadState->selfRefreshCapturing = FALSE;
++                nvEvoSetDpVscSdp(pDispEvo, head,
++                                 &pApiHeadState->infoFrame,
++                                 &pApiHeadState->attributes.color,
++                                 &wakeState);
++                needWakeKickoffMask |= NVBIT(head);
++            }
++        }
++    }
++
++    if (disabledHeadsMask == 0) {
++        return;
++    }
++
++    if (needWakeKickoffMask != 0) {
++        nvEvoUpdateAndKickOff(pDispEvo, TRUE, &wakeState,
++                              TRUE /* releaseElv */);
++    }
++
++    /*
++     * Step 2: Poll sink DPCD (0x2022..0x2024) until the AUX-less ALPM link
++     * wakes and the TCON confirms PR_State == 0 / Inactive (st == 0), then
++     * clear DPCD 0x1B0 = 0 (Panel Replay) followed by DPCD 0x116 = 0 (ALPM).
++     */
++    for (head = 0; head < pDevEvo->numHeads; head++) {
++        const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
++        if (((disabledHeadsMask & NVBIT(head)) != 0) &&
++            pHeadState->pConnectorEvo != NULL &&
++            pHeadState->pConnectorEvo->pDpLibConnector != NULL) {
++            nvDPWaitForPanelReplayExit(
++                pHeadState->pConnectorEvo->pDpLibConnector, 60000ULL);
++            nvDPDisablePanelReplay(pHeadState->pConnectorEvo->pDpLibConnector);
++        }
++    }
++
++    /*
++     * Step 3: Restore standard non-PR Colorimetry VSC SDP (Rev 05h,
++     * SELF_REFRESH = DISABLE) on the GPU head.
++     */
++    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
++        const NVDispApiHeadStateEvoRec *pApiHeadState =
++            &pDispEvo->apiHeadState[apiHead];
++
++        FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
++            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
++            if ((disabledHeadsMask & NVBIT(head)) == 0) {
++                continue;
++            }
++            pHeadState->selfRefreshActive = FALSE;
++            pHeadState->selfRefreshPaused = FALSE;
++            pHeadState->selfRefreshCapturing = FALSE;
++            nvEvoSetDpVscSdp(pDispEvo, head,
++                             &pApiHeadState->infoFrame,
++                             &pApiHeadState->attributes.color,
++                             &disableState);
++        }
++    }
++
++    nvEvoUpdateAndKickOff(pDispEvo, TRUE, &disableState,
++                          TRUE /* releaseElv */);
++}
++
++void nvEvoReenableSelfRefresh(NVDispEvoPtr pDispEvo)
++{
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++    NVEvoUpdateState updateState = { };
++    NvBool anyUpdated = FALSE;
++    NvBool needCaptureWait = FALSE;
++    NvU32 apiHead, head;
++
++    if (pDevEvo->hal->SetDpVscSdp == NULL) {
++        return;
++    }
++
++    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
++        const NVDispApiHeadStateEvoRec *pApiHeadState =
++            &pDispEvo->apiHeadState[apiHead];
++
++        FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
++            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
++            NVDPLibConnectorPtr pDpLibConnector;
++            NvBool usePr;
++
++            if (!nvHeadIsActive(pDispEvo, head)) {
++                continue;
++            }
++            if (pHeadState->selfRefreshActive &&
++                !pHeadState->selfRefreshPaused &&
++                !pHeadState->selfRefreshCapturing) {
++                continue;
++            }
++
++            pDpLibConnector = (pHeadState->pConnectorEvo != NULL) ?
++                pHeadState->pConnectorEvo->pDpLibConnector : NULL;
++            usePr = nvkms_enable_panel_replay() &&
++                    nvDPIsPanelReplaySupported(pDpLibConnector);
++
++            if (!usePr) {
++                continue;
++            }
++
++            if (!pHeadState->selfRefreshActive || pHeadState->selfRefreshPaused) {
++                /*
++                 * Stage 1 (CAPTURING): Keep _RUN_MODE_CONTINUOUS and main link
++                 * awake while transmitting PR_State = 1 (SU = 0) so the sink
++                 * captures a complete full-resolution frame (including hardware
++                 * cursor) into its RFB and reaches PanelReplay_DisplayFromRfb.
++                 */
++                if (!pHeadState->selfRefreshActive) {
++                    if (pDevEvo->hal->DisableAdaptiveSyncSdp != NULL) {
++                        pDevEvo->hal->DisableAdaptiveSyncSdp(pDispEvo, head);
++                    }
++                    if (pDpLibConnector != NULL) {
++                        nvDPEnablePanelReplay(pDpLibConnector);
++                    }
++                }
++                pHeadState->selfRefreshActive = TRUE;
++                pHeadState->selfRefreshPaused = FALSE;
++                pHeadState->selfRefreshCapturing = TRUE;
++                pDispEvo->selfRefresh.captureRetries = 0;
++                nvEvoSetDpVscSdp(pDispEvo, head,
++                                 &pApiHeadState->infoFrame,
++                                 &pApiHeadState->attributes.color,
++                                 &updateState);
++                anyUpdated = TRUE;
++                needCaptureWait = TRUE;
++            } else if (pHeadState->selfRefreshCapturing) {
++                /*
++                 * Stage 2 (STALLED): Only stall scanout and enter AUX-less ALPM
++                 * link sleep AFTER the sink confirms via DPCD 0x2022 that it is
++                 * displaying from its RFB (PanelReplay_DisplayFromRfb).
++                 */
++                if (nvDPIsPanelReplayInRfbMode(pDpLibConnector)) {
++                    pHeadState->selfRefreshCapturing = FALSE;
++                    nvEvoSetDpVscSdp(pDispEvo, head,
++                                     &pApiHeadState->infoFrame,
++                                     &pApiHeadState->attributes.color,
++                                     &updateState);
++                    anyUpdated = TRUE;
++                } else if (pDispEvo->selfRefresh.captureRetries < 4) {
++                    pDispEvo->selfRefresh.captureRetries++;
++                    needCaptureWait = TRUE;
++                } else {
++                    nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
++                                 "DP: sink did not reach Panel Replay RFB mode; keeping continuous scanout");
++                }
++            }
++        }
++    }
++
++    if (anyUpdated) {
++        pDevEvo->hal->Update(pDevEvo, &updateState, TRUE /* releaseElv */);
++    }
++    if (needCaptureWait) {
++        ArmSelfRefreshTimer(pDispEvo, NVKMS_SELF_REFRESH_CAPTURE_WAIT_USEC);
++    }
++}
++
+ /*
+  * Increase the size of the provided raster lock group by 1.
+  *
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-modeset.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-modeset.c
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -3695,6 +3695,8 @@
+                                  TRUE /* releaseElv */);
+         }
+     }
++
++    nvEvoScheduleSelfRefreshIdle(pDispEvo);
+ }
+ 
+ static void AllocatePostModesetDispBandwidth(NVDispEvoPtr pDispEvo,
+@@ -3766,6 +3768,7 @@
+                  sizeof(pWorkArea->modesetUpdateState));
+ 
+     nvDisableVrr(pDispEvo, &pWorkArea->modesetUpdateState.updateState);
++    nvEvoDisableSelfRefresh(pDispEvo);
+ 
+     /* Record the current flip state. */
+     for (head = 0; head < NVKMS_MAX_HEADS_PER_DISP; head++) {
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-rm.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-rm.c
+--- a/src/nvidia-modeset/src/nvkms-rm.c
++++ b/src/nvidia-modeset/src/nvkms-rm.c
+@@ -299,6 +299,11 @@
+ 
+     nvAssert(nvListIsEmpty(&pDispEvo->dpyList));
+ 
++    if (pDispEvo->selfRefresh.idleTimer != NULL) {
++        nvkms_free_timer(pDispEvo->selfRefresh.idleTimer);
++        pDispEvo->selfRefresh.idleTimer = NULL;
++    }
++
+     nvkms_free_ref_ptr(pDispEvo->ref_ptr);
+ 
+     nvInvalidateRasterLockGroupsEvo();
+diff -uNr -x _out -x '*.o' -x '*.ko' -x '*.mod*' -x '.*.cmd' -x conftest -x Module.symvers -x modules.order -x '*.orig' -x '*_binary' -x nv_compiler.h NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-vrr.c /home/pfavr/Projects/debian-n1x/build/nv-7.5/NVIDIA-kernel-module-source-620.85.02/src/nvidia-modeset/src/nvkms-vrr.c
+--- a/src/nvidia-modeset/src/nvkms-vrr.c
++++ b/src/nvidia-modeset/src/nvkms-vrr.c
+@@ -27,6 +27,7 @@
+ #include "nvkms-rm.h"
+ #include "nvkms-rmapi.h"
+ #include "nvkms-vrr.h"
++#include "dp/nvdp-connector.h"
+ #include "dp/nvdp-connector-event-sink.h"
+ #include "nvkms-dpy.h"
+ 
+@@ -515,10 +516,20 @@
+ 
+         if (vrrEnabled && nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type)) {
+             if (nvConnectorUsesDPLib(pHeadState->pConnectorEvo)) {
+-                if (nvDPLibDpyIsAdaptiveSyncSdpSupported(pDpyEvo)) {
+-                    nvDpyUpdateAdaptiveSyncSdp(pDpyEvo, &pApiHeadState->timings, NV_TRUE);
++                const NvBool wantPr =
++                    nvkms_enable_panel_replay() &&
++                    nvDPIsPanelReplaySupported(pHeadState->pConnectorEvo->pDpLibConnector);
++                if (pHeadState->selfRefreshActive || wantPr) {
++                    if (nvDPLibDpyIsAdaptiveSyncSdpSupported(pDpyEvo)) {
++                        nvDpyUpdateAdaptiveSyncSdp(pDpyEvo, &pApiHeadState->timings, NV_FALSE);
++                    }
++                    nvDPLibSetAdaptiveSync(pDispEvo, head, FALSE);
++                } else {
++                    if (nvDPLibDpyIsAdaptiveSyncSdpSupported(pDpyEvo)) {
++                        nvDpyUpdateAdaptiveSyncSdp(pDpyEvo, &pApiHeadState->timings, NV_TRUE);
++                    }
++                    nvDPLibSetAdaptiveSync(pDispEvo, head, TRUE);
+                 }
+-                nvDPLibSetAdaptiveSync(pDispEvo, head, TRUE);
+             } else {
+                 nvHdmiSetVRR(pDispEvo, head,
+                              TRUE, &pApiHeadState->infoFrame.empCtrl, updateState);
+@@ -666,10 +677,12 @@
+                 pDevEvo->hal->SetStallLock(pDispEvo, head,
+                                            enableVrrOnHead[head],
+                                            &updateState);
+-                pDevEvo->hal->SetDisplayRate(pDispEvo, head,
+-                                             enableVrrOnHead[head],
+-                                             &updateState,
+-                                             timeout);
++                if (!pHeadState->selfRefreshActive) {
++                    pDevEvo->hal->SetDisplayRate(pDispEvo, head,
++                                                 enableVrrOnHead[head],
++                                                 &updateState,
++                                                 timeout);
++                }
+             } else if (pHeadState->timings.vrr.type == NVKMS_VRR_TYPE_MEDIA) {
+                 NvU64 targetVTotal = pHeadState->timings.rasterSize.y;
+                 NvU16 targetFraction = 0;

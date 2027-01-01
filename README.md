@@ -14,10 +14,10 @@ hardware-verified on the **Lenovo Yoga Pro 9 15N1X11 (`83SR`)**.
 
 | Subsystem | Status | Provided by |
 |---|---|---|
-| **GPU, 3.8K OLED & USB4 Docks** (`GB20B` + DisplayID 2.0 `4.0..507.5 nits` eDP AUX brightness + DP tunnels) | Working | `linux-image-7.4.0-7.5pre-n1x-debian` (`620.85.02` open modules + upstream PR `#1572` DPMS fix) + locally built `nvidia-firmware-n1x-620.85.02` & `nvidia-userspace-n1x` |
+| **GPU, 3.8K OLED, Panel Replay & USB4 Docks** (`GB20B` + DisplayID 2.0 `4.0..507.5 nits` eDP AUX brightness + eDP 1.5 Panel Replay/AUX-less ALPM `~3.8–5.1 W` idle + DP tunnels) | Working | `linux-image-7.4.0-7.5pre-n1x-debian` (`620.85.02` open modules + `nvidia-0017` Panel Replay + upstream PR `#1572` DPMS fix) + locally built `nvidia-firmware-n1x-620.85.02` & `nvidia-userspace-n1x` |
 | **Wi-Fi 7 & Bluetooth 5.4** (MediaTek `MT7925` `14c3:7925`) | Working | Official Debian `firmware-mediatek` + `wireless-regdb` |
 | **Quad-Speaker SoundWire Audio + Stereo DSP/EQ** (`MT8901` + `CS42L43` + `CS35L56` `17aa:3805`) | Working | `n1x-laptop-support` (ALSA UCM2 + WirePlumber rules + `n1x-extract-speaker-firmware` left/right EQ) + Debian `firmware-cirrus` |
-| **Integrated 8 MP / 4K@30fps Webcam** (`MT8991` ISP8 Pass-1 + Pass-2 + `OV08X40` + idle power-off) | Working | [`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera) (`n1x-camera-dkms` `1.1.0-3` + `n1x-extract-camera-firmware`) |
+| **Integrated 8 MP / 4K@30fps Webcam** (`MT8991` ISP8 Pass-1 + Pass-2 + `OV08X40` + idle power-off) | Working | [`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera) (`n1x-camera-dkms` `1.1.2-1` + `n1x-extract-camera-firmware`) |
 | **Camera Side Privacy Switch** (`SW_CAMERA_LENS_COVER`) | Working | Mainline `ideapad-laptop` (`IDEA4003` + `WMIU` `0x0c`/`0x0d` on `7.5`) / `lenovo-arm64-vpc` (`7.3.6`) + `n1x_cam` |
 | **ForcePad + Yoga Pen Gen 2** (`WACF2205` `04F3:3355`) | Working (**Sent upstream**) | `02-upstream-submitted/0001-HID-recognize-Win8-PTPHQA-...` |
 | **Suspend-to-Idle (`s2idle` / DRIPS deep sleep)** | Working (`~0.94 W` measured) | `01-n1x-soc-base` + `03-upstream-staged/0001-nvme-pci-...` |

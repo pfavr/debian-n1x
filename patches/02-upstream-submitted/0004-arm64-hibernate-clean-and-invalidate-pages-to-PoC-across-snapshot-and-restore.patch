@@ -1,0 +1,292 @@
+From cfaf11cfed4e8613c68e59845d5620ad72dee6f1 Mon Sep 17 00:00:00 2001
+From: Peter Favrholdt <linux@how.dk>
+Date: Sat, 26 Dec 2026 13:46:31 +0100
+Subject: [PATCH] arm64: hibernate: clean and invalidate pages to PoC across
+ snapshot and restore
+
+On arm64, pages mapped as Normal Non-Cacheable (MT_NORMAL_NC /
+pgprot_noncached, such as non-coherent DMA allocations and GPU firmware
+or page-table buffers) remain mapped as cacheable Normal memory in the
+kernel linear map. Across hibernation snapshot and restore, accessing
+image pages through the linear map causes two coherency hazards:
+
+1. Snapshot creation (copy_data_pages()): reading saveable pages through
+   the cacheable linear map can hit stale speculative cache lines sitting
+   above recent non-coherent device writes in DRAM.
+2. Image restore: pages restored either via restore_pblist in
+   swsusp_arch_suspend_exit() (previously cleaned only to PoU) or
+   written directly into free target page frames (including zero pages)
+   leave dirty or clean cache lines in the linear map, shadowing DRAM or
+   later evicting stale lines over subsequent non-coherent device writes.
+
+Add dcache_clean_inval_poc_nosync() and arch_hibernate_flush_page_nosync()
+/ arch_hibernate_flush_sync() hooks so hibernate_flush_pages() batches
+per-page PoC clean+invalidate operations with a single trailing dsb(sy):
+- before copying saveable pages in copy_data_pages(), and
+- in snapshot_write_finalize() for pages restored directly into their
+  target page frames (including zero pages).
+
+In swsusp_arch_suspend_exit(), hoist raw_dcache_line_size out of the
+restore_pblist loop and clean+invalidate each copied page to PoC via
+dcache_by_myline_op_nosync civac (preserving ARM64_WORKAROUND_4311569)
+followed by dsb sy.
+
+Fixes: 82869ac57b5d ("arm64: kernel: Add support for hibernate/suspend-to-disk")
+Signed-off-by: Peter Favrholdt <linux@how.dk>
+---
+ arch/arm64/include/asm/cacheflush.h | 14 ++++++++
+ arch/arm64/kernel/hibernate-asm.S   | 28 +++++++--------
+ arch/arm64/mm/cache.S               | 16 +++++++++
+ include/asm-generic/cacheflush.h    | 12 +++++++
+ kernel/power/snapshot.c             | 53 ++++++++++++++++++++++++++++-
+ 5 files changed, 107 insertions(+), 16 deletions(-)
+
+diff --git a/arch/arm64/include/asm/cacheflush.h b/arch/arm64/include/asm/cacheflush.h
+index 382b4ac373..26dce0f263 100644
+--- a/arch/arm64/include/asm/cacheflush.h
++++ b/arch/arm64/include/asm/cacheflush.h
+@@ -72,6 +72,7 @@
+ extern void caches_clean_inval_pou(unsigned long start, unsigned long end);
+ extern void icache_inval_pou(unsigned long start, unsigned long end);
+ extern void dcache_clean_inval_poc(unsigned long start, unsigned long end);
++void dcache_clean_inval_poc_nosync(unsigned long start, unsigned long end);
+ extern void dcache_inval_poc(unsigned long start, unsigned long end);
+ extern void dcache_clean_poc(unsigned long start, unsigned long end);
+ extern void dcache_inval_poc_nosync(unsigned long start, unsigned long end);
+@@ -141,6 +142,19 @@ static __always_inline void icache_inval_all_pou(void)
+ 	dsb(ish);
+ }
+ 
++#define arch_hibernate_flush_page_nosync arch_hibernate_flush_page_nosync
++static inline void arch_hibernate_flush_page_nosync(void *addr)
++{
++	dcache_clean_inval_poc_nosync((unsigned long)addr,
++				      (unsigned long)addr + PAGE_SIZE);
++}
++
++#define arch_hibernate_flush_sync arch_hibernate_flush_sync
++static inline void arch_hibernate_flush_sync(void)
++{
++	dsb(sy);
++}
++
+ #include <asm-generic/cacheflush.h>
+ 
+ #endif /* __ASM_CACHEFLUSH_H */
+diff --git a/arch/arm64/kernel/hibernate-asm.S b/arch/arm64/kernel/hibernate-asm.S
+index ef8c0b926d..51339b5b04 100644
+--- a/arch/arm64/kernel/hibernate-asm.S
++++ b/arch/arm64/kernel/hibernate-asm.S
+@@ -25,8 +25,8 @@
+  *
+  * Because this code has to be copied to a 'safe' page, it can't call out to
+  * other functions by PC-relative address. Also remember that it may be
+- * mid-way through over-writing other functions. For this reason it contains
+- * code from caches_clean_inval_pou() and uses the copy_page() macro.
++ * mid-way through over-writing other functions. For this reason it uses
++ * dcache_by_myline_op_nosync and the copy_page() macro.
+  *
+  * This 'safe' page is mapped via ttbr0, and executed from there. This function
+  * switches to a copy of the linear map in ttbr1, performs the restore, then
+@@ -36,9 +36,9 @@
+  *
+  * All of memory gets written to, including code. We need to clean the kernel
+  * text to the Point of Coherence (PoC) before secondary cores can be booted.
+- * Because the kernel modules and executable pages mapped to user space are
+- * also written as data, we clean all pages we touch to the Point of
+- * Unification (PoU).
++ * Because kernel modules, user executable pages, and non-cacheable DMA /
++ * driver buffers are also written via the cacheable linear map, we clean and
++ * invalidate all pages we touch to the Point of Coherence (PoC).
+  *
+  * x0: physical address of temporary page tables
+  * x1: physical address of swapper page tables
+@@ -62,6 +62,7 @@ SYM_TYPED_FUNC_START(swsusp_arch_suspend_exit)
+ 
+ 	/* walk the restore_pblist and use copy_page() to over-write memory */
+ 	mov	x19, x3
++	raw_dcache_line_size x11, x2
+ 
+ 1:	ldr	x10, [x19, #HIBERN_PBE_ORIG]
+ 	mov	x0, x10
+@@ -69,20 +70,17 @@ SYM_TYPED_FUNC_START(swsusp_arch_suspend_exit)
+ 
+ 	copy_page	x0, x1, x2, x3, x4, x5, x6, x7, x8, x9
+ 
++	/*
++	 * Clean and invalidate the copied page to PoC so non-cacheable DMA /
++	 * driver mappings (MT_NORMAL_NC, pgprot_noncached) see restored data
++	 * in DRAM without stale or dirty linear-map cache aliases.
++	 */
+ 	add	x1, x10, #PAGE_SIZE
+-	/* Clean the copied page to PoU - based on caches_clean_inval_pou() */
+-	raw_dcache_line_size x2, x3
+-	sub	x3, x2, #1
+-	bic	x4, x10, x3
+-2:	/* clean D line / unified line */
+-alternative_insn "dc cvau, x4",  "dc civac, x4",  ARM64_WORKAROUND_CLEAN_CACHE
+-	add	x4, x4, x2
+-	cmp	x4, x1
+-	b.lo	2b
++	dcache_by_myline_op_nosync civac, x10, x1, x11, x2
+ 
+ 	ldr	x19, [x19, #HIBERN_PBE_NEXT]
+ 	cbnz	x19, 1b
+-	dsb	ish		/* wait for PoU cleaning to finish */
++	dsb	sy		/* wait for PoC cleaning to finish */
+ 
+ 	/* switch to the restored kernels page tables */
+ 	break_before_make_ttbr_switch	x25, x21, x6, x8
+diff --git a/arch/arm64/mm/cache.S b/arch/arm64/mm/cache.S
+index ab75c050f5..df513da73d 100644
+--- a/arch/arm64/mm/cache.S
++++ b/arch/arm64/mm/cache.S
+@@ -114,6 +114,22 @@ SYM_FUNC_START(__pi_dcache_clean_inval_poc)
+ SYM_FUNC_END(__pi_dcache_clean_inval_poc)
+ SYM_FUNC_ALIAS(dcache_clean_inval_poc, __pi_dcache_clean_inval_poc)
+ 
++/*
++ *	dcache_clean_inval_poc_nosync(start, end)
++ *
++ *	Issue the instructions to clean and invalidate D-cache lines for the
++ *	interval [start, end) to the PoC. Not necessarily completed until an
++ *	explicit dsb sy afterward.
++ *
++ *	- start   - virtual start address of region
++ *	- end     - virtual end address of region
++ */
++SYM_FUNC_START(__pi_dcache_clean_inval_poc_nosync)
++	dcache_by_line_op_nosync civac, x0, x1, x2, x3
++	ret
++SYM_FUNC_END(__pi_dcache_clean_inval_poc_nosync)
++SYM_FUNC_ALIAS(dcache_clean_inval_poc_nosync, __pi_dcache_clean_inval_poc_nosync)
++
+ /*
+  *	dcache_clean_pou(start, end)
+  *
+diff --git a/include/asm-generic/cacheflush.h b/include/asm-generic/cacheflush.h
+index 7ee8a179d1..34db32c9e6 100644
+--- a/include/asm-generic/cacheflush.h
++++ b/include/asm-generic/cacheflush.h
+@@ -103,6 +103,18 @@ static inline void flush_cache_vunmap(unsigned long start, unsigned long end)
+ }
+ #endif
+ 
++#ifndef arch_hibernate_flush_page_nosync
++static inline void arch_hibernate_flush_page_nosync(void *addr)
++{
++}
++#endif
++
++#ifndef arch_hibernate_flush_sync
++static inline void arch_hibernate_flush_sync(void)
++{
++}
++#endif
++
+ #ifndef copy_to_user_page
+ #define copy_to_user_page(vma, page, vaddr, dst, src, len)	\
+ 	do { \
+diff --git a/kernel/power/snapshot.c b/kernel/power/snapshot.c
+index 69e526319f..9ada99b88a 100644
+--- a/kernel/power/snapshot.c
++++ b/kernel/power/snapshot.c
+@@ -33,6 +33,7 @@
+ #include <linux/set_memory.h>
+ #include <linux/kfence.h>
+ 
++#include <linux/cacheflush.h>
+ #include <linux/uaccess.h>
+ #include <asm/mmu_context.h>
+ #include <asm/tlbflush.h>
+@@ -1503,6 +1504,40 @@ static inline int copy_data_page(unsigned long dst_pfn, unsigned long src_pfn,
+ }
+ #endif /* CONFIG_HIGHMEM */
+ 
++#ifdef arch_hibernate_flush_page_nosync
++static void hibernate_flush_pages(struct memory_bitmap *bm)
++{
++	unsigned long pfn;
++
++	memory_bm_position_reset(bm);
++	for (;;) {
++		struct page *page;
++
++		pfn = memory_bm_next_pfn(bm);
++		if (unlikely(pfn == BM_END_OF_MAP))
++			break;
++
++		page = pfn_to_page(pfn);
++		if (PageHighMem(page) || hibernate_map_page(page))
++			continue;
++
++		arch_hibernate_flush_page_nosync(page_address(page));
++		if (unlikely(is_kfence_address(page_address(page))))
++			arch_hibernate_flush_sync();
++		hibernate_unmap_page(page);
++	}
++	arch_hibernate_flush_sync();
++}
++
++static inline void hibernate_mark_non_direct_page(struct memory_bitmap *bm)
++{
++	memory_bm_clear_current(bm);
++}
++#else
++static inline void hibernate_flush_pages(struct memory_bitmap *bm) {}
++static inline void hibernate_mark_non_direct_page(struct memory_bitmap *bm) {}
++#endif
++
+ /*
+  * Copy data pages will copy all pages into pages pulled from the copy_bm.
+  * If a page was entirely filled with zeros it will be marked in the zero_bm.
+@@ -1531,6 +1566,12 @@ static int copy_data_pages(struct memory_bitmap *copy_bm,
+ 			if (page_is_saveable(zone, pfn))
+ 				memory_bm_set_bit(orig_bm, pfn);
+ 	}
++	/*
++	 * Clean and invalidate saveable linear-map pages to PoC before copying
++	 * so non-cacheable DMA / driver pages do not capture stale speculative
++	 * cache lines over device DRAM writes.
++	 */
++	hibernate_flush_pages(orig_bm);
+ 	memory_bm_position_reset(orig_bm);
+ 	memory_bm_position_reset(copy_bm);
+ 	copy_pfn = memory_bm_next_pfn(copy_bm);
+@@ -2752,8 +2793,10 @@ static void *get_buffer(struct memory_bitmap *bm, struct chain_allocator *ca)
+ 		return ERR_PTR(-EFAULT);
+ 
+ 	page = pfn_to_page(pfn);
+-	if (PageHighMem(page))
++	if (PageHighMem(page)) {
++		hibernate_mark_non_direct_page(bm);
+ 		return get_highmem_page_buffer(page, ca);
++	}
+ 
+ 	if (swsusp_page_is_forbidden(page) && swsusp_page_is_free(page))
+ 		/*
+@@ -2766,6 +2809,7 @@ static void *get_buffer(struct memory_bitmap *bm, struct chain_allocator *ca)
+ 	 * The "original" page frame has not been allocated and we have to
+ 	 * use a "safe" page frame to store the loaded page.
+ 	 */
++	hibernate_mark_non_direct_page(bm);
+ 	pbe = chain_alloc(ca, sizeof(struct pbe));
+ 	if (!pbe)
+ 		return ERR_PTR(-ENOMEM);
+@@ -2899,6 +2943,13 @@ int snapshot_write_finalize(struct snapshot_handle *handle)
+ 	error = hibernate_restore_protect_page(handle->buffer);
+ 	/* Do that only if we have loaded the image entirely */
+ 	if (handle->cur > 1 && handle->cur > nr_meta_pages + nr_copy_pages + nr_zero_pages) {
++		/*
++		 * Pages restored via restore_pblist are cleaned and invalidated
++		 * to PoC in swsusp_arch_suspend_exit(). Flush pages that were
++		 * restored directly into their target page frames (including
++		 * zero pages) so non-cacheable mappings observe restored DRAM.
++		 */
++		hibernate_flush_pages(&orig_bm);
+ 		memory_bm_recycle(&orig_bm);
+ 		free_highmem_data();
+ 	}
+-- 
+2.55.0
+
