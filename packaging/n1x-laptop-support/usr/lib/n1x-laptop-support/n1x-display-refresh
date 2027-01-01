@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Event-driven KDE Wayland OLED refresh-rate daemon for NVIDIA N1X laptops.
+
+Listens on the system D-Bus for org.freedesktop.UPower (OnBattery),
+org.freedesktop.UPower.PowerProfiles (ActiveProfile), and
+org.freedesktop.login1.Manager (PrepareForSleep) with zero polling, switching
+eDP-1 between 60 Hz and 165 Hz via kscreen-doctor when power state changes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from typing import Any
+
+import gi
+from gi.repository import Gio, GLib
+
+try:
+    from gi.repository import GLibUnix
+except ImportError:
+    GLibUnix = None  # type: ignore[assignment]
+
+CONFIG_PATH = "/etc/default/n1x-display-refresh"
+
+UPOWER_NAME = "org.freedesktop.UPower"
+UPOWER_PATH = "/org/freedesktop/UPower"
+UPOWER_IFACE = "org.freedesktop.UPower"
+
+PPD_NAME = "org.freedesktop.UPower.PowerProfiles"
+PPD_PATH = "/org/freedesktop/UPower/PowerProfiles"
+PPD_IFACE = "org.freedesktop.UPower.PowerProfiles"
+
+LOGIN1_NAME = "org.freedesktop.login1"
+LOGIN1_PATH = "/org/freedesktop/login1"
+LOGIN1_MANAGER_IFACE = "org.freedesktop.login1.Manager"
+
+DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+
+def load_config(path: str = CONFIG_PATH) -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "ENABLED": True,
+        "OUTPUT": "eDP-1",
+        "LOW_HZ": 60,
+        "HIGH_HZ": 165,
+        "BALANCED_BATTERY_HZ": 60,
+        "BALANCED_AC_HZ": 165,
+    }
+    if not os.path.isfile(path):
+        return cfg
+
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key == "ENABLED":
+                    cfg["ENABLED"] = val.lower() not in ("0", "false", "no", "off")
+                elif key == "OUTPUT" and val:
+                    cfg["OUTPUT"] = val
+                elif key in ("LOW_HZ", "HIGH_HZ", "BALANCED_BATTERY_HZ", "BALANCED_AC_HZ"):
+                    try:
+                        cfg[key] = int(val)
+                    except ValueError:
+                        pass
+    except OSError as exc:
+        print(f"n1x-display-refresh: failed to read {path}: {exc}", file=sys.stderr)
+    return cfg
+
+
+def dbus_get_property(
+    bus: Gio.DBusConnection,
+    bus_name: str,
+    obj_path: str,
+    iface_name: str,
+    prop_name: str,
+) -> Any:
+    res = bus.call_sync(
+        bus_name,
+        obj_path,
+        DBUS_PROPS_IFACE,
+        "Get",
+        GLib.Variant("(ss)", (iface_name, prop_name)),
+        GLib.VariantType("(v)"),
+        Gio.DBusCallFlags.NONE,
+        3000,
+        None,
+    )
+    return res.unpack()[0]
+
+
+class DisplayRefreshController:
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.on_battery = False
+        self.active_profile = "balanced"
+        self.sleeping = False
+        self.apply_source_id = 0
+        self.sub_ids: list[int] = []
+
+    def read_system_state(self) -> None:
+        try:
+            self.on_battery = bool(
+                dbus_get_property(
+                    self.bus, UPOWER_NAME, UPOWER_PATH, UPOWER_IFACE, "OnBattery"
+                )
+            )
+        except GLib.Error as exc:
+            print(f"n1x-display-refresh: UPower query failed: {exc}", file=sys.stderr)
+
+        try:
+            prof = dbus_get_property(
+                self.bus, PPD_NAME, PPD_PATH, PPD_IFACE, "ActiveProfile"
+            )
+            if isinstance(prof, str) and prof:
+                self.active_profile = prof
+        except GLib.Error as exc:
+            print(f"n1x-display-refresh: PowerProfiles query failed: {exc}", file=sys.stderr)
+
+    def target_refresh_hz(self) -> int:
+        prof = self.active_profile
+        if prof == "power-saver":
+            return int(self.cfg["LOW_HZ"])
+        if prof == "performance":
+            return int(self.cfg["HIGH_HZ"])
+        if self.on_battery:
+            return int(self.cfg["BALANCED_BATTERY_HZ"])
+        return int(self.cfg["BALANCED_AC_HZ"])
+
+    def query_output(self) -> dict[str, Any] | None:
+        if not shutil.which("kscreen-doctor"):
+            return None
+        try:
+            proc = subprocess.run(
+                ["kscreen-doctor", "-j"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"n1x-display-refresh: kscreen-doctor -j failed: {exc}", file=sys.stderr)
+            return None
+
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return None
+
+        target_name = self.cfg["OUTPUT"]
+        for out in data.get("outputs", []):
+            if out.get("name") == target_name:
+                return out
+        return None
+
+    def apply_now(self) -> bool:
+        self.apply_source_id = 0
+        if not self.cfg.get("ENABLED", True) or self.sleeping:
+            return False
+
+        out = self.query_output()
+        if not out or not out.get("connected") or not out.get("enabled"):
+            return False
+
+        cur_id = str(out.get("currentModeId", ""))
+        modes = out.get("modes", [])
+        cur_mode = next((m for m in modes if str(m.get("id")) == cur_id), None)
+        if not cur_mode:
+            return False
+
+        target_hz = self.target_refresh_hz()
+        cur_hz = round(float(cur_mode.get("refreshRate", 0)))
+        if cur_hz == target_hz:
+            return False
+
+        cur_size = cur_mode.get("size") or out.get("size") or {}
+        width = cur_size.get("width")
+        height = cur_size.get("height")
+
+        best_mode = None
+        for mode in modes:
+            msize = mode.get("size") or {}
+            if msize.get("width") != width or msize.get("height") != height:
+                continue
+            mhz = round(float(mode.get("refreshRate", 0)))
+            if mhz == target_hz:
+                best_mode = mode
+                break
+
+        if not best_mode:
+            print(
+                f"n1x-display-refresh: no {width}x{height}@{target_hz}Hz mode found on {self.cfg['OUTPUT']}",
+                file=sys.stderr,
+            )
+            return False
+
+        mode_id = str(best_mode["id"])
+        output_name = self.cfg["OUTPUT"]
+        power_src = "battery" if self.on_battery else "AC"
+        try:
+            proc = subprocess.run(
+                ["kscreen-doctor", f"output.{output_name}.mode.{mode_id}"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                print(
+                    f"n1x-display-refresh: {output_name} {cur_hz}Hz -> {target_hz}Hz "
+                    f"(profile={self.active_profile}, power={power_src})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"n1x-display-refresh: kscreen-doctor failed ({proc.returncode}): {proc.stderr.strip()}",
+                    file=sys.stderr,
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"n1x-display-refresh: mode switch error: {exc}", file=sys.stderr)
+        return False
+
+    def schedule_apply(self, delay_ms: int = 150) -> None:
+        if self.apply_source_id:
+            GLib.source_remove(self.apply_source_id)
+            self.apply_source_id = 0
+        if not self.sleeping:
+            self.apply_source_id = GLib.timeout_add(delay_ms, self.apply_now)
+
+    def _on_upower_changed(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _signal: str,
+        params: GLib.Variant,
+    ) -> None:
+        iface_name, changed, _invalidated = params.unpack()
+        if iface_name == UPOWER_IFACE and "OnBattery" in changed:
+            new_val = bool(changed["OnBattery"])
+            if new_val != self.on_battery:
+                self.on_battery = new_val
+                self.schedule_apply(150)
+
+    def _on_ppd_changed(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _signal: str,
+        params: GLib.Variant,
+    ) -> None:
+        iface_name, changed, _invalidated = params.unpack()
+        if iface_name == PPD_IFACE and "ActiveProfile" in changed:
+            new_prof = str(changed["ActiveProfile"])
+            if new_prof and new_prof != self.active_profile:
+                self.active_profile = new_prof
+                self.schedule_apply(100)
+
+    def _on_prepare_for_sleep(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _signal: str,
+        params: GLib.Variant,
+    ) -> None:
+        entering = bool(params.unpack()[0])
+        self.sleeping = entering
+        if entering:
+            if self.apply_source_id:
+                GLib.source_remove(self.apply_source_id)
+                self.apply_source_id = 0
+        else:
+            self.read_system_state()
+            self.schedule_apply(1500)
+
+    def subscribe(self) -> None:
+        self.sub_ids.append(
+            self.bus.signal_subscribe(
+                UPOWER_NAME,
+                DBUS_PROPS_IFACE,
+                "PropertiesChanged",
+                UPOWER_PATH,
+                UPOWER_IFACE,
+                Gio.DBusSignalFlags.NONE,
+                self._on_upower_changed,
+            )
+        )
+        self.sub_ids.append(
+            self.bus.signal_subscribe(
+                PPD_NAME,
+                DBUS_PROPS_IFACE,
+                "PropertiesChanged",
+                PPD_PATH,
+                PPD_IFACE,
+                Gio.DBusSignalFlags.NONE,
+                self._on_ppd_changed,
+            )
+        )
+        self.sub_ids.append(
+            self.bus.signal_subscribe(
+                LOGIN1_NAME,
+                LOGIN1_MANAGER_IFACE,
+                "PrepareForSleep",
+                LOGIN1_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_prepare_for_sleep,
+            )
+        )
+
+    def unsubscribe(self) -> None:
+        for sid in self.sub_ids:
+            self.bus.signal_unsubscribe(sid)
+        self.sub_ids.clear()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Event-driven KDE Wayland OLED refresh-rate daemon for NVIDIA N1X laptops"
+    )
+    parser.add_argument("--config", default=CONFIG_PATH, help="Configuration file path")
+    parser.add_argument("--once", action="store_true", help="Evaluate and apply once, then exit")
+    parser.add_argument("--status", action="store_true", help="Print current state and target Hz")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    ctrl = DisplayRefreshController(cfg)
+    ctrl.read_system_state()
+
+    if args.status:
+        out = ctrl.query_output()
+        cur_hz = None
+        if out:
+            cur_id = str(out.get("currentModeId", ""))
+            cur_mode = next((m for m in out.get("modes", []) if str(m.get("id")) == cur_id), None)
+            if cur_mode:
+                cur_hz = round(float(cur_mode.get("refreshRate", 0)))
+        power_src = "battery" if ctrl.on_battery else "AC"
+        print(
+            f"output={cfg['OUTPUT']} current_hz={cur_hz} target_hz={ctrl.target_refresh_hz()} "
+            f"profile={ctrl.active_profile} power={power_src} enabled={cfg['ENABLED']}"
+        )
+        return 0
+
+    if args.once:
+        ctrl.apply_now()
+        return 0
+
+    loop = GLib.MainLoop()
+    sig_add = GLibUnix.signal_add if GLibUnix is not None else GLib.unix_signal_add
+    sig_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (loop.quit(), False)[1])
+    sig_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (loop.quit(), False)[1])
+
+    ctrl.subscribe()
+    ctrl.schedule_apply(400)
+    try:
+        loop.run()
+    finally:
+        ctrl.unsubscribe()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

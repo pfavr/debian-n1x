@@ -14,14 +14,14 @@ hardware-verified on the **Lenovo Yoga Pro 9 15N1X11 (`83SR`)**.
 
 | Subsystem | Status | Provided by |
 |---|---|---|
-| **GPU, 3.8K OLED, Panel Replay & USB4 Docks** (`GB20B` + DisplayID 2.0 `4.0..507.5 nits` eDP AUX brightness + eDP 1.5 Panel Replay/AUX-less ALPM `~3.8–5.1 W` idle + DP tunnels) | Working | `linux-image-7.4.0-7.5pre-n1x-debian` (`620.85.02` open modules + `nvidia-0017` Panel Replay + upstream PR `#1572` DPMS fix) + locally built `nvidia-firmware-n1x-620.85.02` & `nvidia-userspace-n1x` |
+| **GPU, 3.8K OLED, Panel Replay, Auto 60/165 Hz & USB4 Docks** (`GB20B` + DisplayID 2.0 `4.0..507.5 nits` eDP AUX brightness + eDP 1.5 Panel Replay/AUX-less ALPM `~3.8–5.1 W` idle + KDE power-profile 60/165 Hz switching + DP tunnels) | Working | `linux-image-7.4.0-7.5pre-n1x-debian` (`620.85.02` open modules + `nvidia-0017` Panel Replay + upstream PR `#1572` DPMS fix) + `n1x-laptop-support` (`n1x-display-refresh`) + locally built `nvidia-firmware-n1x-620.85.02` & `nvidia-userspace-n1x` |
 | **Wi-Fi 7 & Bluetooth 5.4** (MediaTek `MT7925` `14c3:7925`) | Working | Official Debian `firmware-mediatek` + `wireless-regdb` |
 | **Quad-Speaker SoundWire Audio + Stereo DSP/EQ** (`MT8901` + `CS42L43` + `CS35L56` `17aa:3805`) | Working | `n1x-laptop-support` (ALSA UCM2 + WirePlumber rules + `n1x-extract-speaker-firmware` left/right EQ) + Debian `firmware-cirrus` |
 | **Integrated 8 MP / 4K@30fps Webcam** (`MT8991` ISP8 Pass-1 + Pass-2 + `OV08X40` + idle power-off) | Working | [`pfavr/n1x-camera`](https://github.com/pfavr/n1x-camera) (`n1x-camera-dkms` `1.1.2-1` + `n1x-extract-camera-firmware`) |
 | **Camera Side Privacy Switch** (`SW_CAMERA_LENS_COVER`) | Working | Mainline `ideapad-laptop` (`IDEA4003` + `WMIU` `0x0c`/`0x0d` on `7.5`) / `lenovo-arm64-vpc` (`7.3.6`) + `n1x_cam` |
 | **ForcePad + Yoga Pen Gen 2** (`WACF2205` `04F3:3355`) | Working (**Sent upstream**) | `02-upstream-submitted/0001-HID-recognize-Win8-PTPHQA-...` |
 | **Suspend-to-Idle (`s2idle` / DRIPS deep sleep)** | Working (`~0.94 W` measured) | `01-n1x-soc-base` + `03-upstream-staged/0001-nvme-pci-...` |
-| **Full Hibernation (Suspend-to-Disk)** | Working | `04-local-workarounds/0002-iommu-arm-smmu-v3-...` + `nvidia-0011`/`0013` |
+| **Full Hibernation (Suspend-to-Disk)** | Working (**arm64 PoC & ACPI TAD fixes upstream-ready**) | `02-upstream-submitted/0004-arm64-hibernate-...` + `linux-7.5` `ACPI: TAD` `_CWS` fix + `04-local-workarounds/0002-iommu-arm-smmu-v3-...` + `nvidia-0011`/`0013` |
 | **SoC Power Limits (`PL1`/`PL2`) & Accurate Thermal Zones** | Working (**Thermal fix sent upstream**) | `02-upstream-submitted/0003-ACPI-thermal-...` + `spbm` hwmon + `n1x-spbm-power` |
 | **Dual-Fan RPM, Thermal Profiles, 80% Battery Care, Mic-Mute LED & Keyboard Backlight OSD** | Working | Mainline `ideapad-laptop` + `lenovo-wmi-{gamezone,other,hotkey-utilities}` (`7.5` default) / `lenovo-arm64-vpc` (`7.3.6` fallback) |
 | **CPU CPPC Frequency Scaling** | Working | `n1x-laptop-support` (`71-n1x-cppc.rules`) |
@@ -71,6 +71,8 @@ sudo apt update && sudo apt upgrade
   ```bash
   sudo systemctl enable --now lenovo-conservation-mode.service
   ```
+* **Configure automatic 60 Hz / 165 Hz KDE power-profile switching:**
+  By default, `n1x-display-refresh.service` switches `eDP-1` to `60 Hz` in `power-saver` and on battery in `balanced` (saving an additional `~1.0–1.7 W` on top of Panel Replay), and to `165 Hz` on AC in `balanced` and in `performance`. Edit `/etc/default/n1x-display-refresh` to customize thresholds or set `ENABLED=0`.
 * **Inspect or tune SoC `PL1`/`PL2` power limits:**
   Edit `/etc/default/n1x-spbm-power` and run `sudo n1x-spbm-power apply` (check live telemetry with `n1x-spbm-power status` or `sensors`).
 * **Install the Linux `7.3.6` fallback kernel side-by-side (`7.3.6-n1x-debian`):**

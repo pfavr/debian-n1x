@@ -1,0 +1,18 @@
+[Unit]
+Description=NVIDIA N1X OLED Refresh-Rate Power Profile Policy
+Documentation=https://github.com/pfavr/debian-n1x
+PartOf=graphical-session.target
+After=graphical-session.target plasma-core.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+ExecCondition=/bin/sh -c 'command -v kscreen-doctor >/dev/null 2>&1'
+ExecStart=/usr/lib/n1x-laptop-support/n1x-display-refresh
+Slice=background.slice
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=graphical-session.target

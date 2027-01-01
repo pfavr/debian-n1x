@@ -3,9 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${OUT:-$ROOT/out}"
-SUP_PKGVER="${SUP_PKGVER:-1.1.0-8}"
+SUP_PKGVER="${SUP_PKGVER:-1.1.0-9}"
 KREL="${KREL:-7.4.0-7.5pre-n1x-debian}"
-META_PKGVER="${META_PKGVER:-7.5~pre1-n1x-10}"
+META_PKGVER="${META_PKGVER:-7.5~pre1-n1x-11}"
 MAINTAINER="${MAINTAINER:-Peter Favrholdt <linux@how.dk>}"
 
 mkdir -p "$OUT"
@@ -57,20 +57,24 @@ find "$STAGE_SUP" -type d -exec chmod 0755 {} +
 chmod 0755 "$STAGE_SUP/usr/bin/n1x-spbm-power" \
            "$STAGE_SUP/usr/sbin/n1x-extract-speaker-firmware" \
            "$STAGE_SUP/usr/lib/n1x-laptop-support/kde-chargethresholdhelper" \
-           "$STAGE_SUP/usr/lib/systemd/system-sleep/zz-n1x-kscreenlocker" \
+           "$STAGE_SUP/usr/lib/n1x-laptop-support/n1x-display-refresh" \
+           "$STAGE_SUP/usr/lib/systemd/system-sleep/00-n1x-qt6-gl-reset" \
            "$STAGE_SUP/usr/share/initramfs-tools/hooks/n1x-hardware" \
            "$STAGE_SUP/usr/share/initramfs-tools/scripts/init-top/n1x-boot-brightness"
 chmod 0644 "$STAGE_SUP/etc/default/n1x-spbm-power" \
+           "$STAGE_SUP/etc/default/n1x-display-refresh" \
            "$STAGE_SUP/etc/modprobe.d/"*.conf \
            "$STAGE_SUP/etc/modules-load.d/"*.conf \
            "$STAGE_SUP/usr/lib/n1x-laptop-support/libn1x-kde-conservation.so" \
            "$STAGE_SUP/usr/lib/udev/rules.d/"*.rules \
            "$STAGE_SUP/usr/lib/systemd/system/"*.service \
+           "$STAGE_SUP/usr/lib/systemd/user/"*.service \
            "$STAGE_SUP/usr/share/dbus-1/system-services/"*.service \
            "$STAGE_SUP/usr/share/alsa/ucm2/MediaTek/mt8901-soundwir/"*.conf \
            "$STAGE_SUP/usr/share/wireplumber/wireplumber.conf.d/"*.conf
 
 cat > "$STAGE_SUP/DEBIAN/conffiles" <<'EOF'
+/etc/default/n1x-display-refresh
 /etc/default/n1x-spbm-power
 /etc/modprobe.d/nvidia-n1x.conf
 /etc/modprobe.d/spbm.conf
@@ -156,7 +160,7 @@ Version: ${SUP_PKGVER}
 Architecture: arm64
 Maintainer: ${MAINTAINER}
 Installed-Size: ${SUP_SIZE}
-Depends: python3, systemd, udev, initramfs-tools
+Depends: python3, python3-gi, systemd, udev, initramfs-tools
 Recommends: alsa-ucm-conf, firmware-mediatek, firmware-cirrus, wireless-regdb, wireplumber
 Homepage: https://github.com/pfavr/debian-n1x
 Section: admin
@@ -176,8 +180,10 @@ Description: Debian platform integration for NVIDIA N1X laptops (Lenovo Yoga Pro
     (n1x-extract-speaker-firmware)
   - Optional Lenovo Arm64 VPC 80% battery conservation service (IDEA4003)
     and KDE PowerDevil IDEA4003 conservation_mode integration
-  - Post-hibernate KDE Wayland lockscreen and Plasma shell EGL recovery hook
-    (zz-n1x-kscreenlocker)
+  - Event-driven KDE Wayland 60 Hz / 165 Hz OLED refresh-rate switching tied
+    to UPower battery/AC state and PowerProfiles (n1x-display-refresh)
+  - Pre-chvt1 Qt 6 Wayland EGL recovery hook across cold GSP hibernate resume
+    (00-n1x-qt6-gl-reset)
 EOF
 
 (cd "$STAGE_SUP" && find . -type f ! -path './DEBIAN/*' -printf '%P\0' | sort -z | xargs -0 md5sum) > "$STAGE_SUP/DEBIAN/md5sums"

@@ -1,0 +1,13 @@
+# Automatic OLED refresh-rate policy for NVIDIA N1X laptops (KDE Wayland).
+#
+# Profile mapping:
+#   power-saver (Battery or AC) -> LOW_HZ (60 Hz)
+#   balanced on Battery         -> BALANCED_BATTERY_HZ (60 Hz)
+#   balanced on AC              -> BALANCED_AC_HZ (165 Hz)
+#   performance (Battery or AC) -> HIGH_HZ (165 Hz)
+ENABLED=1
+OUTPUT=eDP-1
+LOW_HZ=60
+HIGH_HZ=165
+BALANCED_BATTERY_HZ=60
+BALANCED_AC_HZ=165
