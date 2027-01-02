@@ -35,7 +35,7 @@ reach mainline Linux:
 
 1. **`0001-nvme-pci-Use-simple-suspend-on-NVIDIA-N1x-laptops.patch`** (and `linux-7.5/` rebase)
    * **Target:** `linux-nvme@lists.infradead.org` (`drivers/nvme/host/pci.c`)
-   * **Why staged:** Selects `NVME_QUIRK_SIMPLE_SUSPEND` via ACPI (`NVDA6210` + `NVDA0200`) across all NVIDIA N1X laptops (measured `0.94 W` average system drain over 45.8 min `s2idle` on `83SR`). Held until N1X `Standby-DRIPS` (`NVDA6210`) lands in mainline so the patch solves a reproducible bug on a vanilla mainline kernel.
+   * **Why staged:** Selects `NVME_QUIRK_SIMPLE_SUSPEND` via ACPI (`NVDA6210` + `NVDA0200`) across all NVIDIA N1X laptops (measured on Linux `7.5` on `83SR`: **`9.64 W`** average drain / `5120 mWh` over `31.9 min` without quirk vs. **`0.96 W`** average drain / `820 mWh` over `51.3 min` with quirk — a **10.0x reduction**). Held until N1X `Standby-DRIPS` (`NVDA6210`) lands in mainline so the patch solves a reproducible bug on a vanilla mainline kernel.
 
 ---
 

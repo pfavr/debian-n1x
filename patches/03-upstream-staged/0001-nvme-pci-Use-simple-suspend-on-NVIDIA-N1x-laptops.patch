@@ -10,9 +10,12 @@ StorageD3Enable = 0 on the internal NVMe root port (such as \_SB.PCI2.RP0
 on the Lenovo Yoga Pro 9 15N1X11, SKU 83SR, BIOS TUCN28WW), leaving the
 drive in host-managed APST prevents the SoC from entering DRIPS.
 
-With this quirk enabled on the Lenovo Yoga Pro 9 15N1X11 (Unionmemory
-UMIS UPJTJ2TBMNW1HDY, fw 1.0L06D0), a 45.8 min s2idle sleep on battery
-consumed 720 mWh (0.94 W average) and resumed cleanly.
+On the Lenovo Yoga Pro 9 15N1X11 (Unionmemory UMIS UPJTJ2TBMNW1HDY,
+1cc4:6d05, fw 1.0L06D0), s2idle on battery without this quirk drains
+5120 mWh over 31.9 min (9.64 W average) as the SoC repeatedly aborts
+LPI-6 / Standby-DRIPS entry.  With NVME_QUIRK_SIMPLE_SUSPEND enabled,
+all CPUs stay in LPI-6 across a 51.3 min s2idle sleep consuming 820 mWh
+(0.96 W average) and resume cleanly.
 
 Set NVME_QUIRK_SIMPLE_SUSPEND for non-Thunderbolt-attached NVMe devices
 when both the NVIDIA N1x PEP device (NVDA6210) and laptop I2C controller
