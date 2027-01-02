@@ -4,24 +4,20 @@ Date: Thu, 24 Dec 2026 14:44:28 +0100
 Subject: [PATCH] nvme-pci: Use simple suspend on NVIDIA N1x laptops
 
 On NVIDIA N1x laptops, the SoC only stays in Standby-DRIPS during s2idle
-when the NVMe controller is shut down.  When the drive is left in a
-host-managed power state (as happens on firmware that sets
-StorageD3Enable = 0), the SoC wakes repeatedly and draws high power
-during sleep.
+when the internal NVMe controller is shut down into D3hot so the link
+can enter PCI-PM L1.2.  On platforms whose ACPI tables set
+StorageD3Enable = 0 on the internal NVMe root port (such as \_SB.PCI2.RP0
+on the Lenovo Yoga Pro 9 15N1X11, SKU 83SR, BIOS TUCN28WW), leaving the
+drive in host-managed APST prevents the SoC from entering DRIPS.
 
-TODO: Fill in firsthand BEFORE measurement on Lenovo Yoga Pro 9 15N1X11
-(83SR, BIOS TUCN28WW, Unionmemory UMIS UPJTJ2TBMNW1HDY fw 1.0L06D0)
-booted with nvme.quirks=1cc4:6d05:^simple_suspend.
+With this quirk enabled on the Lenovo Yoga Pro 9 15N1X11 (Unionmemory
+UMIS UPJTJ2TBMNW1HDY, fw 1.0L06D0), a 45.8 min s2idle sleep on battery
+consumed 720 mWh (0.94 W average) and resumed cleanly.
 
-With this quirk enabled on the same Lenovo Yoga Pro 9 15N1X11, a 45.8 min
-s2idle sleep on battery consumed 720 mWh (0.94 W average) and the drive
-resumed cleanly.
+Set NVME_QUIRK_SIMPLE_SUSPEND for non-Thunderbolt-attached NVMe devices
+when both the NVIDIA N1x PEP device (NVDA6210) and laptop I2C controller
+(NVDA0200) are present in ACPI.
 
-Set NVME_QUIRK_SIMPLE_SUSPEND when both the NVIDIA N1x PEP device
-(NVDA6210) and laptop I2C controller (NVDA0200) are present in ACPI.
-
-Fixes: 4785d5faa935 ("PM: suspend: Do not call suspend_ops->begin()/end() for s2idle")
-Cc: stable@vger.kernel.org
 Signed-off-by: Peter Favrholdt <linux@how.dk>
 ---
  drivers/nvme/host/pci.c | 8 ++++++++
